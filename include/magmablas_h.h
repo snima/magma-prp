@@ -159,6 +159,45 @@ magmablas_htrsm_work(
     magma_int_t flag,
     magmaHalf_ptr d_dinvA, magma_int_t dinvA_length,
     magma_queue_t queue );
+
+// =============================================================================
+// FP16 LU / LASWP low-level CUDA kernels
+void
+magma_hgetf2trsm_2d_native(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr dB, magma_int_t lddb,
+    magma_queue_t queue );
+
+magma_int_t
+magma_hgetf2_native_fused(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv, magma_int_t gbstep,
+    magma_int_t *flags,
+    magma_int_t *info, magma_queue_t queue );
+
+void
+magma_hlaswp_rowparallel_native(
+    magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr dB, magma_int_t lddb,
+    magma_int_t k1, magma_int_t k2,
+    magma_int_t *pivinfo, magma_queue_t queue );
+
+void
+magma_hlaswp_rowserial_native(
+    magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t k1, magma_int_t k2,
+    magma_int_t *dipiv, magma_queue_t queue );
+
+void
+magma_hlaswp_columnserial(
+    magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t lda,
+    magma_int_t k1, magma_int_t k2,
+    magma_int_t *dipiv, magma_queue_t queue );
 }
 
 #endif

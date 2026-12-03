@@ -248,6 +248,7 @@ testing_src += \
 	$(cdir)/testing_htranspose.cpp	\
 	$(cdir)/testing_htrtri_diag.cpp	\
 	$(cdir)/testing_htrsm.cpp	\
+	$(cdir)/testing_hgetrf_full_half_gpu.cpp	\
 
 # ----------
 testing_src += \
