@@ -263,6 +263,7 @@ libmagma_src += \
 	$(cdir)/htrtri_upper.cu		     \
 	$(cdir)/hgetf2_kernels.cu	     \
 	$(cdir)/hgetf2_native_kernel.cu	 \
+	$(cdir)/dgetf2_nopiv_shmem_kernels.cu	 \
 
 # aux files for mixed-precision POSV-IRGMRES
 libmagma_src += \

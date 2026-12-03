@@ -249,6 +249,8 @@ testing_src += \
 	$(cdir)/testing_htrtri_diag.cpp	\
 	$(cdir)/testing_htrsm.cpp	\
 	$(cdir)/testing_hgetrf_full_half_gpu.cpp	\
+	$(cdir)/testing_dgetrf_nopiv_native.cpp	\
+	$(cdir)/testing_sgetrf_nopiv_native.cpp	\
 
 # ----------
 testing_src += \

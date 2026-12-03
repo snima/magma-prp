@@ -65,6 +65,12 @@ libmagma_src += \
 	$(cdir)/hgetrf_panel_native.cpp	\
 	$(cdir)/hgetrf_panel_work_native.cpp	\
 	$(cdir)/hgetrf_full_half_gpu.cpp	\
+	$(cdir)/dgetf2_nopiv_native.cpp	\
+	$(cdir)/dgetrf_panel_nopiv_native.cpp	\
+	$(cdir)/dgetrf_nopiv_native.cpp	\
+	$(cdir)/sgetf2_nopiv_native.cpp	\
+	$(cdir)/sgetrf_panel_nopiv_native.cpp	\
+	$(cdir)/sgetrf_nopiv_native.cpp	\
 	$(cdir)/zgerfs_nopiv_gpu.cpp	\
 	$(cdir)/zgesv_gpu.cpp		\
 	$(cdir)/zgesv_nopiv_gpu.cpp	\
