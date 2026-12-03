@@ -71,6 +71,94 @@ magma_hgemmx(
     float beta,
     float *dC, magma_int_t lddc,
     magma_queue_t queue );
+
+// =============================================================================
+// Auxiliary & Level 3 BLAS FP16 routines
+void
+magmablas_hlacpy(
+    magma_uplo_t uplo,
+    magma_int_t m, magma_int_t n,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magma_queue_t queue );
+
+void
+magmablas_hlascl(
+    magma_type_t type, magma_int_t kl, magma_int_t ku,
+    float cfrom, float cto,
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_queue_t queue,
+    magma_int_t *info );
+
+void
+magmablas_hmaxsc(
+    magma_type_t type, magma_int_t kl, magma_int_t ku,
+    float cfrom, float *max_diag,
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_queue_t queue,
+    magma_int_t *info );
+
+void
+magmablas_hlaset(
+    magma_uplo_t uplo, magma_int_t m, magma_int_t n,
+    float offdiag, float diag,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_queue_t queue );
+
+void
+magmablas_htranspose_inplace(
+    magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_queue_t queue );
+
+void
+magmablas_htranspose(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA,  magma_int_t ldda,
+    magmaHalf_ptr dAT, magma_int_t lddat,
+    magma_queue_t queue );
+
+void
+magmablas_htrtri_diag(
+    magma_uplo_t uplo, magma_diag_t diag, magma_int_t n,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr d_dinvA,
+    magma_queue_t queue );
+
+void
+magmablas_htrsm(
+    magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
+    magma_int_t m, magma_int_t n,
+    float alpha,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magma_queue_t queue );
+
+void
+magmablas_htrsm_outofplace(
+    magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
+    magma_int_t m, magma_int_t n,
+    float alpha,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magmaHalf_ptr       dX, magma_int_t lddx,
+    magma_int_t flag,
+    magmaHalf_ptr d_dinvA, magma_int_t dinvA_length,
+    magma_queue_t queue );
+
+void
+magmablas_htrsm_work(
+    magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
+    magma_int_t m, magma_int_t n,
+    float alpha,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magmaHalf_ptr       dX, magma_int_t lddx,
+    magma_int_t flag,
+    magmaHalf_ptr d_dinvA, magma_int_t dinvA_length,
+    magma_queue_t queue );
 }
 
 #endif
