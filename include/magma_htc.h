@@ -196,6 +196,13 @@ magmablas_convert_dp2hp(
     magma_queue_t queue );
 
 void
+magmablas_dtranspose_dp2hp(
+    magma_int_t m, magma_int_t n,
+    const double  *dA, magma_int_t ldda,
+    magmaHalf  *dB, magma_int_t lddb,
+    magma_queue_t queue );
+
+void
 magmablas_convert_hp2dp(
     magma_int_t m, magma_int_t n,
     const magmaHalf  *dA, magma_int_t ldda,

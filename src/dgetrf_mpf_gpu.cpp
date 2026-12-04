@@ -116,7 +116,12 @@ magma_dgetrf_mpf_gpu_expert(
     magmaHalf_ptr dX_buf      = NULL;
 
     magma_queue_t queues[3] = { NULL, NULL, NULL };
-    magma_event_t events[2] = { NULL, NULL };
+    magma_event_t events[5] = { NULL, NULL, NULL, NULL, NULL };
+    // events[0]: queues[2] trailing update done
+    // events[1]: queues[1] dtranspose_dp2hp done
+    // events[2]: queues[0] hgetrf_recpanel + adjust_ipiv done
+    // events[3]: queues[1] dgetf2_nopiv(A00) + dtranspose(A00) done
+    // events[4]: queues[0] panel lower dtrsm + dtranspose done
 
     /* Check arguments */
     *info = 0;
@@ -152,8 +157,9 @@ magma_dgetrf_mpf_gpu_expert(
     magma_queue_create(cdev, &queues[1]);
     magma_queue_create(cdev, &queues[2]);
 
-    magma_event_create_untimed(&events[0]);
-    magma_event_create_untimed(&events[1]);
+    for (int e = 0; e < 5; ++e) {
+        magma_event_create_untimed(&events[e]);
+    }
 
     if (mode == MagmaNative) {
         // Allocate buffers for hgetrf_recpanel_buf_native (mixed-precision panel path).
@@ -223,36 +229,42 @@ magma_dgetrf_mpf_gpu_expert(
 
         for (j = 0; j < minmn; j += nb) {
 
-            // Get j-th panel from device: transpose into dAP
-            magmablas_dtranspose(nb, m-j, dAT(j,j), lddat, dAP(0,0), maxm, queues[1]);
-
-            // Make a half-precision copy of the panel
-            magmablas_convert_dp2hp(m-j, nb, dAP(0,0), maxm, dAPH(0,0), maxm, queues[1]);
-
-            magma_queue_sync(queues[1]); // wait for transpose and convert
+            rows = m - j;
 
             if (mode == MagmaHybrid) {
-                magma_dgetmatrix_async(m-j, nb, dAP(0,0), maxm, work, ldwork, queues[0]);
+                // Get j-th panel from device: transpose into dAP
+                magmablas_dtranspose(nb, rows, dAT(j,j), lddat, dAP(0,0), maxm, queues[1]);
+                magma_queue_sync(queues[1]);
+                magma_dgetmatrix_async(rows, nb, dAP(0,0), maxm, work, ldwork, queues[0]);
+            }
+            else {
+                // Fused transpose + FP64->FP16 conversion directly into dAPH
+                magmablas_dtranspose_dp2hp(nb, rows, dAT(j,j), lddat, dAPH(0,0), maxm, queues[1]);
+                magma_event_record(events[1], queues[1]);
             }
 
             if (j > 0) {
+                if (mode == MagmaNative) {
+                    magma_queue_wait_event(queues[2], events[3]);
+                }
                 magma_dtrsm(
                     MagmaRight, MagmaUpper, MagmaNoTrans, MagmaUnit,
                     n-(j+nb), nb,
                     c_one, dAT(j-nb, j-nb), lddat,
                            dAT(j-nb, j+nb), lddat, queues[2] );
 
+                if (mode == MagmaNative) {
+                    magma_queue_wait_event(queues[2], events[4]);
+                }
                 magma_dgemm(
                     MagmaNoTrans, MagmaNoTrans,
-                    n-(j+nb), m-j, nb,
+                    n-(j+nb), rows, nb,
                     c_neg_one, dAT(j-nb, j+nb), lddat,
                                dAT(j,    j-nb), lddat,
                     c_one,     dAT(j,    j+nb), lddat, queues[2] );
 
                 magma_event_record(events[0], queues[2]);
             }
-
-            rows = m - j;
 
             if (mode == MagmaHybrid) {
                 // CPU panel factorization
@@ -263,7 +275,7 @@ magma_dgetrf_mpf_gpu_expert(
                 }
 
                 // Send j-th panel to device
-                magma_dsetmatrix_async(m-j, nb, work, ldwork, dAP, maxm, queues[0]);
+                magma_dsetmatrix_async(rows, nb, work, ldwork, dAP, maxm, queues[0]);
 
                 for (i = j; i < j + nb; ++i) {
                     ipiv[i] += j;
@@ -271,8 +283,11 @@ magma_dgetrf_mpf_gpu_expert(
                 magmablas_dlaswp(n, dAT(0,0), lddat, j+1, j+nb, ipiv, 1, queues[1]);
 
                 magma_queue_sync(queues[0]); // wait to set dAP
+                magmablas_dtranspose(rows, nb, dAP(0,0), maxm, dAT(j,j), lddat, queues[1]);
             }
             else {
+                // FP16 panel pivoting on queues[0] (overlaps with queues[2] trailing update)
+                magma_queue_wait_event(queues[0], events[1]);
                 magma_hgetrf_recpanel_work_native(
                     rows, nb, dAPH(0,0), maxm,
                     dipiv+j, dipivinfo, dinfo, j,
@@ -280,30 +295,47 @@ magma_dgetrf_mpf_gpu_expert(
                     queues[0], queues[1] );
 
                 adjust_ipiv(dipiv+j, nb, j, queues[0]);
-                magma_igetvector_async(nb, dipiv+j, 1, ipiv+j, 1, queues[0]);
+                magma_event_record(events[2], queues[0]);
 
-                magma_queue_sync(queues[0]);
+                // Apply pivots on GPU after both FP16 pivot list and trailing update are ready
+                magma_queue_wait_event(queues[1], events[2]);
+                if (j > 0) {
+                    magma_queue_wait_event(queues[1], events[0]);
+                }
 
 #ifdef SWP_CHUNK
+                magma_igetvector(nb, dipiv+j, 1, ipiv+j, 1, queues[1]);
                 magmablas_dlaswp(n, dAT(0,0), lddat, j+1, j+nb, ipiv, 1, queues[1]);
 #else
                 magma_dlaswp_columnserial(n, dAT(0,0), lddat, j+1, j+nb, dipiv, queues[1]);
 #endif
 
-                magmablas_dtranspose(nb, m-j, dAT(j,j), lddat, dAP(0,0), maxm, queues[1]);
+                // Factor diagonal block A0,0 on queues[1]
+                magmablas_dtranspose(nb, rows, dAT(j,j), lddat, dAP(0,0), maxm, queues[1]);
                 magma_dgetf2_nopiv_native(nb, nb, dAP(0,0), maxm, dinfo, 0, queues[1]);
+                magmablas_dtranspose(nb, nb, dAP(0,0), maxm, dAT(j,j), lddat, queues[1]);
+                magma_event_record(events[3], queues[1]);
 
-                magma_dtrsm(
-                    MagmaRight, MagmaUpper, MagmaNoTrans, MagmaNonUnit,
-                    rows-nb, nb,
-                    c_one, dAP(0, 0), maxm,
-                           dAP(nb,0), maxm, queues[1] );
+                // Custom LA: update lower panel (A1,0, A2,0) on queues[0] in parallel with top DTRSM on queues[1]
+                if (rows > nb) {
+                    magma_queue_wait_event(queues[0], events[3]);
+                    magma_dtrsm(
+                        MagmaRight, MagmaUpper, MagmaNoTrans, MagmaNonUnit,
+                        rows-nb, nb,
+                        c_one, dAP(0, 0), maxm,
+                               dAP(nb,0), maxm, queues[0] );
+                    magmablas_dtranspose(rows-nb, nb, dAP(nb,0), maxm, dAT(j+nb,j), lddat, queues[0]);
+                    magma_event_record(events[4], queues[0]);
+                }
+                else {
+                    magma_event_record(events[4], queues[1]);
+                }
             }
 
-            magmablas_dtranspose(m-j, nb, dAP(0,0), maxm, dAT(j,j), lddat, queues[1]);
-
             // Next panel update
-            magma_queue_wait_event(queues[1], events[0]);
+            if (mode == MagmaHybrid) {
+                magma_queue_wait_event(queues[1], events[0]);
+            }
 
             if (j + nb < minmn - nb) {
                 magma_dtrsm(
@@ -312,6 +344,9 @@ magma_dgetrf_mpf_gpu_expert(
                     c_one, dAT(j, j   ), lddat,
                            dAT(j, j+nb), lddat, queues[1] );
 
+                if (mode == MagmaNative) {
+                    magma_queue_wait_event(queues[1], events[4]);
+                }
                 magma_dgemm(
                     MagmaNoTrans, MagmaNoTrans,
                     nb, m-(j+nb), nb,
@@ -326,6 +361,9 @@ magma_dgetrf_mpf_gpu_expert(
                     c_one, dAT(j, j   ), lddat,
                            dAT(j, j+nb), lddat, queues[1] );
 
+                if (mode == MagmaNative) {
+                    magma_queue_wait_event(queues[1], events[4]);
+                }
                 magma_dgemm(
                     MagmaNoTrans, MagmaNoTrans,
                     n-(j+nb), m-(j+nb), nb,
@@ -410,8 +448,9 @@ magma_dgetrf_mpf_gpu_expert(
 
 cleanup:
     // Destroy events
-    if (events[0] != NULL) magma_event_destroy(events[0]);
-    if (events[1] != NULL) magma_event_destroy(events[1]);
+    for (int e = 0; e < 5; ++e) {
+        if (events[e] != NULL) magma_event_destroy(events[e]);
+    }
 
     // Destroy queues
     if (queues[0] != NULL) magma_queue_destroy(queues[0]);

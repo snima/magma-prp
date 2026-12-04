@@ -467,4 +467,74 @@ magmablas_convert_hp2dp(
 
 }
 
+/***************************************************************************/
+#define TRANS_DP2HP_TILE 32
+#define TRANS_DP2HP_ROWS 8
+
+__global__ void
+dtranspose_dp2hp_kernel(
+    int m, int n,
+    const double * __restrict__ dA, int ldda,
+          magmaHalf * __restrict__ dB, int lddb )
+{
+    __shared__ magmaHalf tile[TRANS_DP2HP_TILE][TRANS_DP2HP_TILE + 1];
+
+    int x = blockIdx.x * TRANS_DP2HP_TILE + threadIdx.x;
+    int y = blockIdx.y * TRANS_DP2HP_TILE + threadIdx.y;
+
+    if (x < m) {
+        #pragma unroll
+        for (int k = 0; k < TRANS_DP2HP_TILE; k += TRANS_DP2HP_ROWS) {
+            if (y + k < n) {
+                tile[threadIdx.y + k][threadIdx.x] = __float2half((float)dA[x + (size_t)(y + k) * ldda]);
+            }
+        }
+    }
+    __syncthreads();
+
+    int bx = blockIdx.y * TRANS_DP2HP_TILE + threadIdx.x;
+    int by = blockIdx.x * TRANS_DP2HP_TILE + threadIdx.y;
+
+    if (bx < n) {
+        #pragma unroll
+        for (int k = 0; k < TRANS_DP2HP_TILE; k += TRANS_DP2HP_ROWS) {
+            if (by + k < m) {
+                dB[bx + (size_t)(by + k) * lddb] = tile[threadIdx.x][threadIdx.y + k];
+            }
+        }
+    }
+}
+
+extern "C" void
+magmablas_dtranspose_dp2hp(
+    magma_int_t m, magma_int_t n,
+    const double *dA, magma_int_t ldda,
+          magmaHalf *dB, magma_int_t lddb,
+    magma_queue_t queue )
+{
+    magma_int_t info = 0;
+    if ( m < 0 )
+        info = -1;
+    else if ( n < 0 )
+        info = -2;
+    else if ( ldda < max(1, m) )
+        info = -4;
+    else if ( lddb < max(1, n) )
+        info = -6;
+
+    if ( info != 0 ) {
+        magma_xerbla( __func__, -(info) );
+        return;
+    }
+
+    if ( m == 0 || n == 0 ) {
+        return;
+    }
+
+    dim3 threads( TRANS_DP2HP_TILE, TRANS_DP2HP_ROWS, 1 );
+    dim3 grid( magma_ceildiv( m, TRANS_DP2HP_TILE ), magma_ceildiv( n, TRANS_DP2HP_TILE ), 1 );
+    dtranspose_dp2hp_kernel <<< grid, threads, 0, queue->cuda_stream() >>>
+        ( m, n, dA, ldda, dB, lddb );
+}
+
 #endif
