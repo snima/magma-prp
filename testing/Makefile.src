@@ -251,6 +251,7 @@ testing_src += \
 	$(cdir)/testing_hgetrf_full_half_gpu.cpp	\
 	$(cdir)/testing_dgetrf_nopiv_native.cpp	\
 	$(cdir)/testing_sgetrf_nopiv_native.cpp	\
+	$(cdir)/testing_dgetrf_mpf_gpu.cpp	\
 
 # ----------
 testing_src += \

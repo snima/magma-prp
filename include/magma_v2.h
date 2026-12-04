@@ -38,5 +38,6 @@
 #include "magma_htc.h"
 #include "magma_h.h"
 #include "magma_nopiv.h"
+#include "magma_mpf.h"
 
 #endif // MAGMA_V2_H
