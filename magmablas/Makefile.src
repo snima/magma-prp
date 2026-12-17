@@ -249,7 +249,13 @@ libmagma_src += \
 	$(cdir)/hlag2s.cu	             \
 	$(cdir)/hlaconvert.cu	         \
 	$(cdir)/hlaswp.cu		         \
+	$(cdir)/hlaswp_native.cu	         \
 	$(cdir)/hset_pointer.cu		     \
+	$(cdir)/htrsm.cu		         \
+	$(cdir)/htrtri_diag.cu		     \
+	$(cdir)/htrtri_lower.cu		     \
+	$(cdir)/htrtri_upper.cu		     \
+	$(cdir)/hgetf2_native_kernel.cu	 \
 
 # aux files for mixed-precision POSV-IRGMRES
 libmagma_src += \
@@ -261,16 +267,19 @@ $(cdir)/strtri_diag.$(o_ext): $(cdir)/strtri.cuh
 $(cdir)/dtrtri_diag.$(o_ext): $(cdir)/dtrtri.cuh
 $(cdir)/ctrtri_diag.$(o_ext): $(cdir)/ctrtri.cuh
 $(cdir)/ztrtri_diag.$(o_ext): $(cdir)/ztrtri.cuh
+$(cdir)/htrtri_diag.$(o_ext): $(cdir)/htrtri.cuh
 
 $(cdir)/strtri_upper.$(o_ext): $(cdir)/strtri.cuh $(cdir)/strtri_upper_device.cuh
 $(cdir)/dtrtri_upper.$(o_ext): $(cdir)/dtrtri.cuh $(cdir)/dtrtri_upper_device.cuh
 $(cdir)/ctrtri_upper.$(o_ext): $(cdir)/ctrtri.cuh $(cdir)/ctrtri_upper_device.cuh
 $(cdir)/ztrtri_upper.$(o_ext): $(cdir)/ztrtri.cuh $(cdir)/ztrtri_upper_device.cuh
+$(cdir)/htrtri_upper.$(o_ext): $(cdir)/htrtri.cuh $(cdir)/htrtri_upper_device.cuh
 
 $(cdir)/strtri_lower.$(o_ext): $(cdir)/strtri.cuh $(cdir)/strtri_lower_device.cuh
 $(cdir)/dtrtri_lower.$(o_ext): $(cdir)/dtrtri.cuh $(cdir)/dtrtri_lower_device.cuh
 $(cdir)/ctrtri_lower.$(o_ext): $(cdir)/ctrtri.cuh $(cdir)/ctrtri_lower_device.cuh
 $(cdir)/ztrtri_lower.$(o_ext): $(cdir)/ztrtri.cuh $(cdir)/ztrtri_lower_device.cuh
+$(cdir)/htrtri_lower.$(o_ext): $(cdir)/htrtri.cuh $(cdir)/htrtri_lower_device.cuh
 
 $(cdir)/sgerbt.$(o_ext): $(cdir)/sgerbt.h
 $(cdir)/dgerbt.$(o_ext): $(cdir)/dgerbt.h

@@ -34,6 +34,15 @@ single (s), double (d), single-complex (c), double-complex (z).
         with the panels factored on the GPU instead of the CPU
       - An expert interface (magma_<T>getrf_nopiv_expert_gpu_work) uses the
         workspace, queues, and events given by the caller
+    * New Functionality: LU factorization with pivots chosen in half precision
+      - Contributed by Nima Sahraneshinsamani, José I. Aliaga, and Sandra Catalán
+        (Universitat Jaume I), and José R. Herrero (Universitat Politècnica de Catalunya)
+      - magma_dgetrf_mpf_native (mixed-precision panel factorization) computes the
+        LU factorization with partial pivoting in double precision, on the GPU only.
+        The pivots of each panel are chosen from a scaled FP16 copy of the panel;
+        the rows are then swapped in FP64, and the panel and trailing matrix are
+        factored in FP64 without further pivoting.
+      - New FP16 routines: magmablas_htrsm, magmablas_htrsm_work, magmablas_htrtri_diag
 
 2.10.0 - Feb 23, 2026
     * New Functionality: Batch SVD

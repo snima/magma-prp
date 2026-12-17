@@ -864,6 +864,16 @@ magma_int_t magma_get_zgetrf_native_nb( magma_int_t m, magma_int_t n )
 
 
 /******************************************************************************/
+/// @return nb for magma_dgetrf_mpf_native based on m, n
+magma_int_t magma_get_dgetrf_mpf_nb( magma_int_t m, magma_int_t n )
+{
+    // on a V100 GPU, the dgetrf native values are within noise of the best nb,
+    // n = 2048 to 20480; not yet tuned on other GPUs
+    return magma_get_dgetrf_native_nb( m, n );
+}
+
+
+/******************************************************************************/
 /// @return nb for sgehrd based on n
 magma_int_t magma_get_sgehrd_nb( magma_int_t n )
 {
