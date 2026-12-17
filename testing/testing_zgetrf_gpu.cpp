@@ -232,7 +232,7 @@ int main( int argc, char** argv)
                Performs operation using MAGMA
                =================================================================== */
             init_matrix( opts, M, N, h_A, lda );
-            if ( opts.version == 2 ) {
+            if ( opts.version == 2 || opts.version == 6 || opts.version == 7 ) {
                 // no pivoting versions, so set ipiv to identity
                 for (magma_int_t i=0; i < min_mn; ++i ) {
                     ipiv[i] = i+1;
@@ -295,6 +295,38 @@ int main( int argc, char** argv)
                     magma_free_pinned( hwork );
                 }
 
+                if( dwork != NULL ) {
+                    magma_free( dwork );
+                }
+            }
+            else if ( opts.version == 6 ) {
+                gpu_time = magma_wtime();
+                magma_zgetrf_nopiv_native( M, N, d_A, ldda, &info);
+                gpu_time = magma_wtime() - gpu_time;
+            }
+            else if ( opts.version == 7 ) {
+                // expert interface, no pivoting
+                magma_int_t nb = magma_get_zgetrf_native_nb(M, N);
+                // query workspace
+                void *dwork = NULL;
+                magma_int_t ldwork[1] = {-1};
+                magma_zgetrf_nopiv_expert_gpu_work(
+                    M, N, NULL, ldda, &info, nb,
+                    NULL, ldwork, events, queues );
+
+                // alloc workspace
+                if( ldwork[0] > 0 ) {
+                    magma_malloc( (void**)&dwork, ldwork[0] );
+                }
+
+                // time actual call only
+                gpu_time = magma_wtime();
+                magma_zgetrf_nopiv_expert_gpu_work(
+                    M, N, d_A, ldda, &info, nb,
+                    dwork, ldwork, events, queues );
+                gpu_time = magma_wtime() - gpu_time;
+
+                // free workspace
                 if( dwork != NULL ) {
                     magma_free( dwork );
                 }

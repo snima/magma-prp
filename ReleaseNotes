@@ -27,6 +27,13 @@ single (s), double (d), single-complex (c), double-complex (z).
 
 2.11.0 - XXX XX, XXXX
     * Native (GPU only) mode added to magma_<T>getrs_gpu
+    * New Functionality: Native (GPU only) LU factorization without pivoting
+      - Contributed by Nima Sahraneshinsamani and Sandra Catalán (Universitat Jaume I),
+        and José R. Herrero (Universitat Politècnica de Catalunya)
+      - magma_<T>getrf_nopiv_native factors a general matrix without pivoting,
+        with the panels factored on the GPU instead of the CPU
+      - An expert interface (magma_<T>getrf_nopiv_expert_gpu_work) uses the
+        workspace, queues, and events given by the caller
 
 2.10.0 - Feb 23, 2026
     * New Functionality: Batch SVD

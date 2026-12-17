@@ -66,6 +66,7 @@ libmagma_src += \
 	$(cdir)/zgesv_nopiv_gpu.cpp	\
 	$(cdir)/zgetrf_gpu.cpp		\
 	$(cdir)/zgetrf_nopiv_gpu.cpp	\
+	$(cdir)/zgetrf_nopiv_native.cpp	\
 	$(cdir)/zgetri_gpu.cpp		\
 	$(cdir)/zgetrs_gpu.cpp		\
 	$(cdir)/zgetrs_nopiv_gpu.cpp	\

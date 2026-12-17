@@ -819,6 +819,8 @@ lu = (
 	('testing_zgetrf_gpu', '--version 3 -c2', n,    ''), # zgetrf_native
 	('testing_zgetrf_gpu', '--version 4 -c2', n,    ''), # zgetrf hybrid expert api
 	('testing_zgetrf_gpu', '--version 5 -c2', n,    ''), # zgetrf native expert api
+	('testing_zgetrf_gpu', '--version 6 -c2', n,    ''), # zgetrf_nopiv_native
+	('testing_zgetrf_gpu', '--version 7 -c2', n,    ''), # zgetrf_nopiv native expert api
 	('testing_zgetf2_gpu',             '-c',  n + tall,  ''),
 	('testing_zgetri_gpu',             '-c',  n,    ''),
 	('testing_zgetri_gpu', '--version 2 -c',  n,    ''),
