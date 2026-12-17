@@ -874,6 +874,26 @@ magma_int_t magma_get_dgetrf_mpf_nb( magma_int_t m, magma_int_t n )
 
 
 /******************************************************************************/
+/// @return nb for magma_dhgetrf_native based on m, n
+magma_int_t magma_get_dhgetrf_nb( magma_int_t m, magma_int_t n )
+{
+    magma_int_t nb;
+    magma_int_t minmn = min( m, n );
+    magma_int_t arch = magma_getdevice_arch();
+    if ( arch == 700 ) {
+        // based on experiments using a V100 GPU, n = 1024 to 20480
+        if ( minmn < 6144 ) nb = 512;
+        else                nb = 1024;
+    }
+    else {
+        // not yet tuned on other GPUs; use the dgetrf native values
+        nb = magma_get_dgetrf_native_nb( m, n );
+    }
+    return nb;
+}
+
+
+/******************************************************************************/
 /// @return nb for sgehrd based on n
 magma_int_t magma_get_sgehrd_nb( magma_int_t n )
 {

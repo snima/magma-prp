@@ -592,6 +592,7 @@ blas = (
 	# left/right, lower/upper, no-trans/conj-trans, non-unit/unit diag
 	('testing_htrsm',               '-c',  n + wide,   ''), # FP16, all side/uplo/trans/diag
 	('testing_htrtri_diag',         '-c',  n,          ''),
+	('testing_htranspose',          '',    mn,         ''),
 	('testing_ztrsm',   '-SL -L    -DN  -c',  n + wide,   ''),
 	('testing_ztrsm',   '-SL -L    -DU  -c',  n + wide,   ''),
 	('testing_ztrsm',   '-SL -L -C -DN  -c',  n + wide,   ''),
@@ -825,6 +826,8 @@ lu = (
 	('testing_zgetrf_gpu', '--version 7 -c2', n,    ''), # zgetrf_nopiv native expert api
 	('testing_dgetrf_mpf_gpu',         '-c2', n,    ''), # dgetrf_mpf_native, FP16 pivoting
 	('testing_dgetrf_mpf_gpu',         '-c',  mn,   ''),
+	('testing_dhgetrf_gpu',            '-c2', n,    ''), # dhgetrf_native, FP16 factorization
+	('testing_dhgetrf_gpu',            '-c',  mn,   ''),
 	('testing_zgetf2_gpu',             '-c',  n + tall,  ''),
 	('testing_zgetri_gpu',             '-c',  n,    ''),
 	('testing_zgetri_gpu', '--version 2 -c',  n,    ''),

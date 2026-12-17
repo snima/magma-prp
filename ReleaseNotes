@@ -43,6 +43,13 @@ single (s), double (d), single-complex (c), double-complex (z).
         the rows are then swapped in FP64, and the panel and trailing matrix are
         factored in FP64 without further pivoting.
       - New FP16 routines: magmablas_htrsm, magmablas_htrsm_work, magmablas_htrtri_diag
+    * New Functionality: LU factorization in half precision of a double precision matrix
+      - Contributed by Nima Sahraneshinsamani, José I. Aliaga, and Sandra Catalán
+        (Universitat Jaume I), and José R. Herrero (Universitat Politècnica de Catalunya)
+      - magma_dhgetrf_native factors a column-scaled FP16 copy of the matrix with
+        partial pivoting, on the GPU only, and returns the factors in double precision.
+        The factors have FP16 accuracy.
+      - New FP16 routines: magmablas_htranspose, magma_hlaswp_columnserial
 
 2.10.0 - Feb 23, 2026
     * New Functionality: Batch SVD

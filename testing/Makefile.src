@@ -247,6 +247,8 @@ testing_src += \
 	$(cdir)/testing_htrsm.cpp		\
 	$(cdir)/testing_htrtri_diag.cpp	\
 	$(cdir)/testing_dgetrf_mpf_gpu.cpp	\
+	$(cdir)/testing_dhgetrf_gpu.cpp	\
+	$(cdir)/testing_htranspose.cpp	\
 
 # ----------
 testing_src += \
