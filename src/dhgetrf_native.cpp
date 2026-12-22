@@ -83,6 +83,8 @@
                   factorization has been completed, but the factor U is
                   exactly singular, and division by zero will occur if it
                   is used to solve a system of equations.
+                  This can also happen for a matrix that is nonsingular in
+                  FP64, if it is singular after rounding to FP16.
 
     Further Details
     ---------------
