@@ -12,8 +12,9 @@
        @author Sandra Catalan (Universitat Jaume I)
        @author Jose R. Herrero (Universitat Politecnica de Catalunya)
 
-       FP16 version of ztrsm.cu: the gemm calls use magma_hgemm, and the
-       diagonal blocks are inverted by magmablas_htrtri_diag.
+       FP16 version of ztrsm.cu: the gemm calls use magma_hgemm. Unlike
+       ztrsm.cu, only IB-by-IB (16-by-16) diagonal blocks are inverted, and
+       the solve is recursive; see the comment above htrsm_recursive.
 */
 #include <cuda.h>    // for CUDA_VERSION
 #include "magma_internal.h"
@@ -24,11 +25,129 @@
 #if CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)
 
 /******************************************************************************/
+// Why only 16-by-16 diagonal blocks are inverted in FP16.
+// ztrsm.cu inverts NB-by-NB (128-by-128) diagonal blocks. For a unit lower
+// triangular matrix with |l_ij| <= 1, as in LU with partial pivoting, the
+// entries of the inverse of a k-by-k block can be as large as 2^(k-2). In FP16
+// (largest value 65504) the inverse can then overflow for k >= 18, and the
+// solution becomes NaN although it is representable; well before overflow,
+// the large entries also cancel and lose accuracy. For k = 16 the entries are
+// at most 2^14, so this code inverts only IB-by-IB (16-by-16) blocks, and
+// solves recursively: the triangular matrix is split in two halves, one half
+// is solved, the other right-hand side is updated with one magma_hgemm, and
+// the other half is solved. Most of the work is in the large magma_hgemm
+// calls of the first levels, as with the NB-by-NB blocks.
+//
+// The inverse of the IB-by-IB diagonal block starting at row k is stored in
+// d_dinvA at the same place as in magmablas_htrtri_diag, i.e., inside the
+// NB-by-NB block that contains it. The diagonal IB-by-IB blocks of an
+// NB-by-NB inverse are the inverses of the IB-by-IB blocks, so d_dinvA
+// computed by magmablas_htrtri_diag (flag = 0) can also be used.
+#define d_dinvA(k_) (d_dinvA + ((k_)/NB)*NB*NB + ((k_)%NB)*(NB+1))
+
+// Inverts the IB-by-IB diagonal blocks of the n-by-n triangular matrix A.
+static void htrsm_invert_diag_blocks(
+        magma_uplo_t uplo, magma_diag_t diag, magma_int_t n,
+        magmaHalf_const_ptr dA, magma_int_t ldda,
+        magmaHalf_ptr d_dinvA, magma_queue_t queue )
+{
+    int nblocks = magma_ceildiv( n, IB );
+    if (uplo == MagmaLower) {
+        htrtri_diag_lower_kernel
+            <<< nblocks, IB, 0, queue->cuda_stream() >>>
+            ( diag, n, dA, ldda, d_dinvA );
+    }
+    else {
+        htrtri_diag_upper_kernel
+            <<< nblocks, IB, 0, queue->cuda_stream() >>>
+            ( diag, n, dA, ldda, d_dinvA );
+    }
+}
+
+// Solves op(A)*X = alpha*B (side = MagmaLeft) or X*op(A) = alpha*B
+// (side = MagmaRight) into dX, where dA points to the diagonal element k0 of
+// the full triangular matrix, whose IB-by-IB diagonal blocks are inverted in
+// d_dinvA. Blocks of B not yet solved are overwritten by the updates.
+static void htrsm_recursive(
+        magma_side_t side, magma_uplo_t uplo, magma_trans_t transA,
+        magma_int_t m, magma_int_t n,
+        magmaHalf alpha,
+        magmaHalf_const_ptr dA, magma_int_t ldda,
+        magmaHalf_ptr       dB, magma_int_t lddb,
+        magmaHalf_ptr       dX, magma_int_t lddx,
+        magmaHalf_const_ptr d_dinvA, magma_int_t k0,
+        magma_queue_t queue )
+{
+    #define dA(i_, j_) (dA + (i_) + (j_)*ldda)
+    #define dB(i_, j_) (dB + (i_) + (j_)*lddb)
+    #define dX(i_, j_) (dX + (i_) + (j_)*lddx)
+
+    const magmaHalf c_neg_one = __float2half_rn( MAGMA_S_NEG_ONE );
+    const magmaHalf c_one     = __float2half_rn( MAGMA_S_ONE );
+    const magmaHalf c_zero    = __float2half_rn( MAGMA_S_ZERO );
+
+    // order of A
+    const magma_int_t k = (side == MagmaLeft ? m : n);
+    if (k <= IB) {
+        // X = alpha * op(inv(A)) * B  or  X = alpha * B * op(inv(A))
+        if (side == MagmaLeft) {
+            magma_hgemm( transA, MagmaNoTrans, m, n, m, alpha, d_dinvA(k0), NB, dB, lddb, c_zero, dX, lddx, queue );
+        }
+        else {
+            magma_hgemm( MagmaNoTrans, transA, m, n, n, alpha, dB, lddb, d_dinvA(k0), NB, c_zero, dX, lddx, queue );
+        }
+        return;
+    }
+
+    // split op(A) into 2-by-2 blocks; k1 is a multiple of IB, so that the
+    // diagonal blocks of both halves start at the inverted IB-by-IB blocks
+    const magma_int_t k1 = magma_roundup( k/2, IB );
+    const magma_int_t k2 = k - k1;
+    const bool notrans = (transA == MagmaNoTrans);
+    const bool op_lower = ((uplo == MagmaLower) == notrans);  // op(A) is lower triangular
+    magmaHalf_const_ptr opA12 = (notrans ? dA(0, k1) : dA(k1, 0));  // op(A)(0:k1-1, k1:k-1)
+    magmaHalf_const_ptr opA21 = (notrans ? dA(k1, 0) : dA(0, k1));  // op(A)(k1:k-1, 0:k1-1)
+
+    if (side == MagmaLeft) {
+        if (op_lower) {
+            // X1 = op(A11) \ (alpha*B1);  B2 = alpha*B2 - op(A)21*X1;  X2 = op(A22) \ B2
+            htrsm_recursive( side, uplo, transA, k1, n, alpha, dA, ldda, dB, lddb, dX, lddx, d_dinvA, k0, queue );
+            magma_hgemm( transA, MagmaNoTrans, k2, n, k1, c_neg_one, opA21, ldda, dX, lddx, alpha, dB(k1,0), lddb, queue );
+            htrsm_recursive( side, uplo, transA, k2, n, c_one, dA(k1,k1), ldda, dB(k1,0), lddb, dX(k1,0), lddx, d_dinvA, k0+k1, queue );
+        }
+        else {
+            // X2 first, then X1
+            htrsm_recursive( side, uplo, transA, k2, n, alpha, dA(k1,k1), ldda, dB(k1,0), lddb, dX(k1,0), lddx, d_dinvA, k0+k1, queue );
+            magma_hgemm( transA, MagmaNoTrans, k1, n, k2, c_neg_one, opA12, ldda, dX(k1,0), lddx, alpha, dB, lddb, queue );
+            htrsm_recursive( side, uplo, transA, k1, n, c_one, dA, ldda, dB, lddb, dX, lddx, d_dinvA, k0, queue );
+        }
+    }
+    else {
+        if (! op_lower) {
+            // X1 = (alpha*B1) / op(A11);  B2 = alpha*B2 - X1*op(A)12;  X2 = B2 / op(A22)
+            htrsm_recursive( side, uplo, transA, m, k1, alpha, dA, ldda, dB, lddb, dX, lddx, d_dinvA, k0, queue );
+            magma_hgemm( MagmaNoTrans, transA, m, k2, k1, c_neg_one, dX, lddx, opA12, ldda, alpha, dB(0,k1), lddb, queue );
+            htrsm_recursive( side, uplo, transA, m, k2, c_one, dA(k1,k1), ldda, dB(0,k1), lddb, dX(0,k1), lddx, d_dinvA, k0+k1, queue );
+        }
+        else {
+            // X2 first, then X1
+            htrsm_recursive( side, uplo, transA, m, k2, alpha, dA(k1,k1), ldda, dB(0,k1), lddb, dX(0,k1), lddx, d_dinvA, k0+k1, queue );
+            magma_hgemm( MagmaNoTrans, transA, m, k1, k2, c_neg_one, dX(0,k1), lddx, opA21, ldda, alpha, dB, lddb, queue );
+            htrsm_recursive( side, uplo, transA, m, k1, c_one, dA, ldda, dB, lddb, dX, lddx, d_dinvA, k0, queue );
+        }
+    }
+
+    #undef dA
+    #undef dB
+    #undef dX
+}
+
+
+/******************************************************************************/
 // Data path, all in FP16 in GPU memory:
-//   1. the NB-by-NB diagonal blocks of A are inverted into d_dinvA
-//      (magmablas_htrtri_diag, if flag is nonzero);
-//   2. block by block, X_i = inv(A_ii) * B_i, and the blocks of B not yet
-//      solved are updated, B = B - A_ki * X_i; both are magma_hgemm calls;
+//   1. the IB-by-IB diagonal blocks of A are inverted into d_dinvA
+//      (if flag is nonzero);
+//   2. htrsm_recursive computes X in dX (magma_hgemm calls);
 //   3. magmablas_htrsm_work copies X from dX to dB.
 static bool htrsm_outofplace(
         magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
@@ -41,17 +160,8 @@ static bool htrsm_outofplace(
         magmaHalf_ptr d_dinvA, magma_int_t dinvA_length,
         magma_queue_t queue )
 {
-#define dA(i_, j_) (dA + (i_) + (j_)*ldda)
-#define dB(i_, j_) (dB + (i_) + (j_)*lddb)
-#define dX(i_, j_) (dX + (i_) + (j_)*lddx)
-#define d_dinvA(i_) (d_dinvA + (i_)*NB)
+    const magmaHalf h_alpha = __float2half_rn( alpha );
 
-    const magmaHalf c_neg_one = __float2half_rn( MAGMA_S_NEG_ONE );
-    const magmaHalf c_one     = __float2half_rn( MAGMA_S_ONE );
-    const magmaHalf c_zero    = __float2half_rn( MAGMA_S_ZERO );
-    const magmaHalf h_alpha   = __float2half_rn( alpha );
-
-    magma_int_t i, jb;
     magma_int_t nrowA = (side == MagmaLeft ? m : n);
 
     magma_int_t min_dinvA_length;
@@ -107,170 +217,17 @@ static bool htrsm_outofplace(
         return true;
     }
 
-    if (side == MagmaLeft) {
-        // invert diagonal blocks
-        if (flag)
-            magmablas_htrtri_diag( uplo, diag, m, dA, ldda, d_dinvA, queue );
-
-        if (transA == MagmaNoTrans) {
-            if (uplo == MagmaLower) {
-                // left, lower no-transpose
-                // handle first block separately with alpha
-                jb = min(NB, m);
-
-                magma_hgemm( MagmaNoTrans, MagmaNoTrans, jb, n, jb, h_alpha, d_dinvA(0), NB, dB, lddb, c_zero, dX, lddx, queue );
-                if (NB < m) {
-                    magma_hgemm( MagmaNoTrans, MagmaNoTrans, m-NB, n, NB, c_neg_one, dA(NB,0), ldda, dX, lddx, h_alpha, dB(NB,0), lddb, queue );
-
-                    // remaining blocks
-                    for( i=NB; i < m; i += NB ) {
-                        jb = min(m-i, NB);
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, jb, n, jb, c_one, d_dinvA(i), NB, dB(i,0), lddb, c_zero, dX(i,0), lddx, queue );
-
-                        if (i+NB >= m)
-                            break;
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, m-i-NB, n, NB, c_neg_one, dA(i+NB,i), ldda, dX(i,0), lddx, c_one, dB(i+NB,0), lddb, queue );
-                    }
-                }
-            }
-            else {
-                // left, upper no-transpose
-                // handle first block separately with alpha
-                jb = (m % NB == 0) ? NB : (m % NB);
-                i = m-jb;
-                magma_hgemm( MagmaNoTrans, MagmaNoTrans, jb, n, jb, h_alpha, d_dinvA(i), NB, dB(i,0), lddb, c_zero, dX(i,0), lddx, queue );
-                if (i-NB >= 0) {
-                    magma_hgemm( MagmaNoTrans, MagmaNoTrans, i, n, jb, c_neg_one, dA(0,i), ldda, dX(i,0), lddx, h_alpha, dB, lddb, queue );
-                    // remaining blocks
-                    for( i=m-jb-NB; i >= 0; i -= NB ) {
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, NB, n, NB, c_one, d_dinvA(i), NB, dB(i,0), lddb, c_zero, dX(i,0), lddx, queue );
-                        if (i-NB < 0)
-                            break;
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, i, n, NB, c_neg_one, dA(0,i), ldda, dX(i,0), lddx, c_one, dB, lddb, queue );
-                    }
-                }
-            }
-        }
-        else {  // transA == MagmaTrans || transA == MagmaConjTrans
-            if (uplo == MagmaLower) {
-                // left, lower transpose
-                // handle first block separately with alpha
-                jb = (m % NB == 0) ? NB : (m % NB);
-                i = m-jb;
-                magma_hgemm( transA, MagmaNoTrans, jb, n, jb, h_alpha, d_dinvA(i), NB, dB(i,0), lddb, c_zero, dX(i,0), lddx, queue );
-                if (i-NB >= 0) {
-                    magma_hgemm( transA, MagmaNoTrans, i, n, jb, c_neg_one, dA(i,0), ldda, dX(i,0), lddx, h_alpha, dB, lddb, queue );
-                    // remaining blocks
-                    for( i=m-jb-NB; i >= 0; i -= NB ) {
-                        magma_hgemm( transA, MagmaNoTrans, NB, n, NB, c_one, d_dinvA(i), NB, dB(i,0), lddb, c_zero, dX(i,0), lddx, queue );
-                        if (i-NB < 0)
-                            break;
-                        magma_hgemm( transA, MagmaNoTrans, i, n, NB, c_neg_one, dA(i,0), ldda, dX(i,0), lddx, c_one, dB, lddb, queue );
-                    }
-                }
-            }
-            else {
-                // left, upper transpose
-                // handle first block separately with alpha
-                jb = min(NB, m);
-                magma_hgemm( transA, MagmaNoTrans, jb, n, jb, h_alpha, d_dinvA(0), NB, dB, lddb, c_zero, dX, lddx, queue );
-                if (NB < m) {
-                    magma_hgemm( transA, MagmaNoTrans, m-NB, n, NB, c_neg_one, dA(0, NB), ldda, dX, lddx, h_alpha, dB(NB,0), lddb, queue );
-                    // remaining blocks
-                    for( i=NB; i < m; i += NB ) {
-                        jb = min(m-i, NB);
-                        magma_hgemm( transA, MagmaNoTrans, jb, n, jb, c_one, d_dinvA(i), NB, dB(i,0), lddb, c_zero, dX(i,0), lddx, queue );
-                        if (i+NB >= m)
-                            break;
-                        magma_hgemm( transA, MagmaNoTrans, m-i-NB, n, NB, c_neg_one, dA(i,i+NB), ldda, dX(i,0), lddx, c_one, dB(i+NB,0), lddb, queue );
-                    }
-                }
-            }
-        }
+    // invert the IB-by-IB diagonal blocks, then solve
+    if (flag) {
+        htrsm_invert_diag_blocks( uplo, diag, nrowA, dA, ldda, d_dinvA, queue );
     }
-    else {  // side == MagmaRight
-        // invert diagonal blocks
-        if (flag)
-            magmablas_htrtri_diag( uplo, diag, n, dA, ldda, d_dinvA, queue );
+    htrsm_recursive( side, uplo, transA, m, n, h_alpha, dA, ldda, dB, lddb, dX, lddx,
+                     d_dinvA, 0, queue );
 
-        if (transA == MagmaNoTrans) {
-            if (uplo == MagmaLower) {
-                // right, lower no-transpose
-                // handle first block separately with alpha
-                jb = (n % NB == 0) ? NB : (n % NB);
-                i = n-jb;
-                magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, jb, jb, h_alpha, dB(0,i), lddb, d_dinvA(i), NB, c_zero, dX(0,i), lddx, queue );
-                if (i-NB >= 0) {
-                    magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, i, jb, c_neg_one, dX(0,i), lddx, dA(i,0), ldda, h_alpha, dB, lddb, queue );
-                    // remaining blocks
-                    for( i=n-jb-NB; i >= 0; i -= NB ) {
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, NB, NB, c_one, dB(0,i), lddb, d_dinvA(i), NB, c_zero, dX(0,i), lddx, queue );
-                        if (i-NB < 0)
-                            break;
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, i, NB, c_neg_one, dX(0,i), lddx, dA(i,0), ldda, c_one, dB, lddb, queue );
-                    }
-                }
-            }
-            else {
-                // right, upper no-transpose
-                // handle first block separately with alpha
-                jb = min(NB, n);
-                magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, jb, jb, h_alpha, dB, lddb, d_dinvA(0), NB, c_zero, dX, lddx, queue );
-                if (NB < n) {
-                    magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, n-NB, NB, c_neg_one, dX, lddx, dA(0,NB), ldda, h_alpha, dB(0,NB), lddb, queue );
-                    // remaining blocks
-                    for( i=NB; i < n; i += NB ) {
-                        jb = min(NB, n-i);
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, jb, jb, c_one, dB(0,i), lddb, d_dinvA(i), NB, c_zero, dX(0,i), lddx, queue );
-                        if (i+NB >= n)
-                            break;
-                        magma_hgemm( MagmaNoTrans, MagmaNoTrans, m, n-i-NB, NB, c_neg_one, dX(0,i), lddx, dA(i,i+NB), ldda, c_one, dB(0,i+NB), lddb, queue );
-                    }
-                }
-            }
-        }
-        else { // transA == MagmaTrans || transA == MagmaConjTrans
-            if (uplo == MagmaLower) {
-                // right, lower transpose
-                // handle first block separately with alpha
-                jb = min(NB, n);
-                magma_hgemm( MagmaNoTrans, transA, m, jb, jb, h_alpha, dB, lddb, d_dinvA(0), NB, c_zero, dX, lddx, queue );
-                if (NB < n) {
-
-                    magma_hgemm( MagmaNoTrans, transA, m, n-NB, NB, c_neg_one, dX, lddx, dA(NB,0), ldda, h_alpha, dB(0,NB), lddb, queue );
-                    // remaining blocks
-                    for( i=NB; i < n; i += NB ) {
-                        jb = min(NB, n-i);
-                        magma_hgemm( MagmaNoTrans, transA, m, jb, jb, c_one, dB(0,i), lddb, d_dinvA(i), NB, c_zero, dX(0,i), lddx, queue );
-                        if (i+NB >= n)
-                            break;
-                        magma_hgemm( MagmaNoTrans, transA, m, n-i-NB, NB, c_neg_one, dX(0,i), lddx, dA(NB+i,i), ldda, c_one, dB(0,i+NB), lddb, queue );
-                    }
-                }
-            }
-            else {
-                // right, upper transpose
-                // handle first block separately with alpha
-                jb = (n % NB == 0) ? NB : (n % NB);
-                i = n-jb;
-                magma_hgemm( MagmaNoTrans, transA, m, jb, jb, h_alpha, dB(0,i), lddb, d_dinvA(i), NB, c_zero, dX(0,i), lddx, queue );
-                if (i-NB >= 0) {
-                    magma_hgemm( MagmaNoTrans, transA, m, i, jb, c_neg_one, dX(0,i), lddx, dA(0,i), ldda, h_alpha, dB, lddb, queue );
-
-                    // remaining blocks
-                    for( i=n-jb-NB; i >= 0; i -= NB ) {
-                        magma_hgemm( MagmaNoTrans, transA, m, NB, NB, c_one, dB(0,i), lddb, d_dinvA(i), NB, c_zero, dX(0,i), lddx, queue );
-                        if (i-NB < 0)
-                            break;
-                        magma_hgemm( MagmaNoTrans, transA, m, i, NB, c_neg_one, dX(0,i), lddx, dA(0,i), ldda, c_one, dB, lddb, queue );
-
-                    }
-                }
-            }
-        }
-    }
     return true;
 }
+
+#undef d_dinvA
 
 /***************************************************************************//**
     Solves a triangular system in FP16, like magmablas_strsm_work:
