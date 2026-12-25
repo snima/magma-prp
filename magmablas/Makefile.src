@@ -273,6 +273,7 @@ libmagma_src += \
 	$(cdir)/hlaswp.cu		         \
 	$(cdir)/hlaswp_native.cu	         \
 	$(cdir)/hset_pointer.cu		     \
+	$(cdir)/htranspose.cu		     \
 	$(cdir)/htrsm.cu		         \
 	$(cdir)/htrtri_diag.cu		     \
 	$(cdir)/htrtri_lower.cu		     \

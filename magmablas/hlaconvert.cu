@@ -11,7 +11,8 @@
        @author Sandra Catalan (Universitat Jaume I)
        @author Jose R. Herrero (Universitat Politecnica de Catalunya)
 
-       Added to the original file: magmablas_dtranspose_dp2hp_scaled.
+       Added to the original file: magmablas_dtranspose_dp2hp_scaled,
+       magmablas_dtranspose_dp2hp_colscaled, and magmablas_htranspose_hp2dp_unscaled.
 
        @precisions magmaHalf
 */
@@ -473,15 +474,20 @@ magmablas_convert_hp2dp(
 }
 
 /******************************************************************************/
+// Scaled transposes. Data path of every transpose kernel below: a
+// TRANS_DP2HP_TILE x TRANS_DP2HP_TILE tile is read from global memory along
+// the columns of A (coalesced), converted, stored in shared memory (one
+// padding column avoids bank conflicts), and written to global memory along
+// the columns of B (coalesced). The scaling factors are computed first, in a
+// separate kernel, and read from global memory.
 #define TRANS_DP2HP_TILE 32
 #define TRANS_DP2HP_ROWS 8
 
 // Power of two s such that max * s is in [0.5, 1), where max is given as the
 // bit pattern of a non-negative double. Returns 1 if max is zero, inf or nan.
 static __device__ double
-pow2_scale( unsigned long long bits )
+pow2_scale_of( double max )
 {
-    const double max = __longlong_as_double( (long long) bits );
     if (!(max > 0.0) || !(max < INFINITY)) {
         return 1.0;
     }
@@ -490,6 +496,12 @@ pow2_scale( unsigned long long bits )
     // for a subnormal max, max * s cannot reach [0.5, 1) within the double
     // range; use the largest power of two instead of overflowing to inf
     return ldexp( 1.0, min( -e, 1023 ));
+}
+
+static __device__ double
+pow2_scale( unsigned long long bits )
+{
+    return pow2_scale_of( __longlong_as_double( (long long) bits ));
 }
 
 // B = (A*S)^T: the tile is read along the columns of A and written along
@@ -656,6 +668,301 @@ magmablas_dtranspose_dp2hp_scaled(
     grid.y = magma_ceildiv( n, TRANS_DP2HP_TILE );
     dtranspose_dp2hp_scaled_kernel <<< grid, threads, 0, queue->cuda_stream() >>>
         ( m, n, dA, ldda, dB, lddb, colmax );
+}
+
+
+/******************************************************************************/
+// dscale[j] = power of two s such that max_i |A(i,j)| * s is in [0.5, 1).
+// One thread block per column; NaN is ignored by fmax.
+#define COLSCALE_NTH 256
+
+__global__ void
+colscale_kernel(
+    int m, int n, const double * __restrict__ dA, int ldda,
+    double * __restrict__ dscale )
+{
+    __shared__ double red[COLSCALE_NTH];
+    const int j = blockIdx.x;
+    const double *dAj = dA + (size_t)j * ldda;
+
+    double max = 0.0;
+    for (int i = threadIdx.x; i < m; i += COLSCALE_NTH) {
+        max = fmax( max, fabs( dAj[i] ));
+    }
+    red[threadIdx.x] = max;
+    __syncthreads();
+
+    for (int k = COLSCALE_NTH/2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) {
+            red[threadIdx.x] = fmax( red[threadIdx.x], red[threadIdx.x + k] );
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        dscale[j] = pow2_scale_of( red[0] );
+    }
+}
+
+// B = (A*D)^T, where D = diag(dscale). Same tiling as
+// dtranspose_dp2hp_scaled_kernel; column y of A is scaled by dscale[y].
+__global__ void
+dtranspose_dp2hp_colscaled_kernel(
+    int m, int n,
+    const double * __restrict__ dA, int ldda,
+    magmaHalf * __restrict__ dB, int lddb,
+    const double * __restrict__ dscale )
+{
+    __shared__ magmaHalf tile[TRANS_DP2HP_TILE][TRANS_DP2HP_TILE + 1];
+
+    int x = blockIdx.x * TRANS_DP2HP_TILE + threadIdx.x;
+    int y = blockIdx.y * TRANS_DP2HP_TILE + threadIdx.y;
+
+    if (x < m) {
+        #pragma unroll
+        for (int k = 0; k < TRANS_DP2HP_TILE; k += TRANS_DP2HP_ROWS) {
+            if (y + k < n) {
+                tile[threadIdx.y + k][threadIdx.x] =
+                    (magmaHalf)(float)( dA[x + (size_t)(y + k) * ldda] * dscale[y + k] );
+            }
+        }
+    }
+    __syncthreads();
+
+    int bx = blockIdx.y * TRANS_DP2HP_TILE + threadIdx.x;
+    int by = blockIdx.x * TRANS_DP2HP_TILE + threadIdx.y;
+
+    if (bx < n) {
+        #pragma unroll
+        for (int k = 0; k < TRANS_DP2HP_TILE; k += TRANS_DP2HP_ROWS) {
+            int col = by + k;
+            if (col < m) {
+                dB[bx + (size_t)col * lddb] = tile[threadIdx.x][threadIdx.y + k];
+            }
+        }
+    }
+}
+
+// B = A^T, converted to double; the upper triangle of B (i <= j)
+// is divided by dscale[j], which is a power of two, so exactly.
+// *dnonfinite is set to max( m-j ) over the columns j of B with Inf or NaN; the
+// maximum needs no other initial value than 0.
+__global__ void
+htranspose_hp2dp_unscaled_kernel(
+    int m, int n,
+    const magmaHalf * __restrict__ dA, int ldda,
+    double * __restrict__ dB, int lddb,
+    const double * __restrict__ dscale, int *dnonfinite )
+{
+    __shared__ magmaHalf tile[TRANS_DP2HP_TILE][TRANS_DP2HP_TILE + 1];
+
+    int x = blockIdx.x * TRANS_DP2HP_TILE + threadIdx.x;
+    int y = blockIdx.y * TRANS_DP2HP_TILE + threadIdx.y;
+
+    if (x < m) {
+        #pragma unroll
+        for (int k = 0; k < TRANS_DP2HP_TILE; k += TRANS_DP2HP_ROWS) {
+            if (y + k < n) {
+                tile[threadIdx.y + k][threadIdx.x] = dA[x + (size_t)(y + k) * ldda];
+            }
+        }
+    }
+    __syncthreads();
+
+    int bx = blockIdx.y * TRANS_DP2HP_TILE + threadIdx.x;
+    int by = blockIdx.x * TRANS_DP2HP_TILE + threadIdx.y;
+
+    if (bx < n) {
+        int nonfinite = 0;
+        #pragma unroll
+        for (int k = 0; k < TRANS_DP2HP_TILE; k += TRANS_DP2HP_ROWS) {
+            int col = by + k;
+            if (col < m) {
+                const float a = (float) tile[threadIdx.x][threadIdx.y + k];
+                if (! isfinite( a )) {
+                    nonfinite = max( nonfinite, m - col );
+                }
+                double b = (double) a;
+                if (bx <= col) {
+                    b /= dscale[col];
+                }
+                dB[bx + (size_t)col * lddb] = b;
+            }
+        }
+        if (nonfinite > 0) {
+            atomicMax( dnonfinite, nonfinite );
+        }
+    }
+}
+
+
+/***************************************************************************//**
+    Purpose
+    -------
+    magmablas_dtranspose_dp2hp_colscaled transposes the m-by-n FP64 matrix A
+    into the n-by-m FP16 matrix B, B = (A*D)^T, where D = diag(d_1, ..., d_n)
+    scales each column of A by a power of two, such that the largest absolute
+    value of each scaled column is in [0.5, 1). The scaling factors are
+    returned in dscale, for magmablas_htranspose_hp2dp_unscaled.
+    It is used by magma_dhgetrf_native: the scaling keeps the values inside
+    the FP16 range, and the scaling of columns does not change the pivots
+    chosen by partial pivoting in exact arithmetic.
+
+    The scaling is exact in FP64; the values are then rounded to FP32 and
+    to FP16. A column of zeros, or with Inf, is not scaled (d_j = 1).
+
+    Arguments
+    ---------
+    @param[in]
+    m       INTEGER
+            The number of rows of the matrix A, and columns of B.  M >= 0.
+
+    @param[in]
+    n       INTEGER
+            The number of columns of the matrix A, and rows of B.  N >= 0.
+
+    @param[in]
+    dA      DOUBLE PRECISION array, dimension (LDDA,N), on the GPU.
+            The m-by-n matrix A.
+
+    @param[in]
+    ldda    INTEGER
+            The leading dimension of the array dA.  LDDA >= max(1,M).
+
+    @param[out]
+    dB      HALF array, dimension (LDDB,M), on the GPU.
+            The n-by-m matrix B = (A*D)^T.
+
+    @param[in]
+    lddb    INTEGER
+            The leading dimension of the array dB.  LDDB >= max(1,N).
+
+    @param[out]
+    dscale  DOUBLE PRECISION array on the GPU, dimension (N).
+            The scaling factors d_1, ..., d_n.
+
+    @param[in]
+    queue   magma_queue_t
+            Queue to execute in.
+
+    @ingroup magma_laconvert
+*******************************************************************************/
+extern "C" void
+magmablas_dtranspose_dp2hp_colscaled(
+    magma_int_t m, magma_int_t n,
+    const double *dA, magma_int_t ldda, magmaHalf *dB, magma_int_t lddb,
+    double *dscale, magma_queue_t queue )
+{
+    magma_int_t info = 0;
+    if ( m < 0 )
+        info = -1;
+    else if ( n < 0 )
+        info = -2;
+    else if ( ldda < max(1, m) )
+        info = -4;
+    else if ( lddb < max(1, n) )
+        info = -6;
+
+    if ( info != 0 ) {
+        magma_xerbla( __func__, -(info) );
+        return;
+    }
+
+    if ( m == 0 || n == 0 ) {
+        return;
+    }
+
+    colscale_kernel <<< n, COLSCALE_NTH, 0, queue->cuda_stream() >>>
+        ( m, n, dA, ldda, dscale );
+
+    dim3 threads( TRANS_DP2HP_TILE, TRANS_DP2HP_ROWS, 1 );
+    dim3 grid( magma_ceildiv( m, TRANS_DP2HP_TILE ), magma_ceildiv( n, TRANS_DP2HP_TILE ), 1 );
+    dtranspose_dp2hp_colscaled_kernel <<< grid, threads, 0, queue->cuda_stream() >>>
+        ( m, n, dA, ldda, dB, lddb, dscale );
+}
+
+
+/***************************************************************************//**
+    Purpose
+    -------
+    magmablas_htranspose_hp2dp_unscaled transposes the m-by-n FP16 matrix A
+    into the n-by-m FP64 matrix B, B = A^T, and divides the upper triangle
+    of B, B(i,j) with i <= j, by dscale(j). It undoes the column scaling of
+    magmablas_dtranspose_dp2hp_colscaled on the U factor of an LU
+    factorization: if (A*D) = P*L*U, then A = P*L*(U*D^{-1}).
+    It also reports whether A has Inf or NaN.
+
+    Arguments
+    ---------
+    @param[in]
+    m       INTEGER
+            The number of rows of the matrix A, and columns of B.  M >= 0.
+
+    @param[in]
+    n       INTEGER
+            The number of columns of the matrix A, and rows of B.  N >= 0.
+
+    @param[in]
+    dA      HALF array, dimension (LDDA,N), on the GPU.
+            The m-by-n matrix A.
+
+    @param[in]
+    ldda    INTEGER
+            The leading dimension of the array dA.  LDDA >= max(1,M).
+
+    @param[out]
+    dB      DOUBLE PRECISION array, dimension (LDDB,M), on the GPU.
+            The n-by-m matrix B.
+
+    @param[in]
+    lddb    INTEGER
+            The leading dimension of the array dB.  LDDB >= max(1,N).
+
+    @param[in]
+    dscale  DOUBLE PRECISION array on the GPU, dimension (M).
+            The scaling factors, powers of two, from
+            magmablas_dtranspose_dp2hp_colscaled.
+
+    @param[in,out]
+    dnonfinite  INTEGER, stored on the GPU.
+            On entry, 0. On exit, 0 if all entries of A are finite; otherwise
+            M - j + 1, where j is the first column of B (1 <= j <= M) that has
+            Inf or NaN.
+
+    @param[in]
+    queue   magma_queue_t
+            Queue to execute in.
+
+    @ingroup magma_laconvert
+*******************************************************************************/
+extern "C" void
+magmablas_htranspose_hp2dp_unscaled(
+    magma_int_t m, magma_int_t n,
+    const magmaHalf *dA, magma_int_t ldda, double *dB, magma_int_t lddb,
+    const double *dscale, magma_int_t *dnonfinite, magma_queue_t queue )
+{
+    magma_int_t info = 0;
+    if ( m < 0 )
+        info = -1;
+    else if ( n < 0 )
+        info = -2;
+    else if ( ldda < max(1, m) )
+        info = -4;
+    else if ( lddb < max(1, n) )
+        info = -6;
+
+    if ( info != 0 ) {
+        magma_xerbla( __func__, -(info) );
+        return;
+    }
+
+    if ( m == 0 || n == 0 ) {
+        return;
+    }
+
+    dim3 threads( TRANS_DP2HP_TILE, TRANS_DP2HP_ROWS, 1 );
+    dim3 grid( magma_ceildiv( m, TRANS_DP2HP_TILE ), magma_ceildiv( n, TRANS_DP2HP_TILE ), 1 );
+    htranspose_hp2dp_unscaled_kernel <<< grid, threads, 0, queue->cuda_stream() >>>
+        ( m, n, dA, ldda, dB, lddb, dscale, (int*) dnonfinite );
 }
 
 #endif

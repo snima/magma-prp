@@ -21,7 +21,8 @@
 
 #if CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)
 
-#define SWP_WIDTH 4    // number of columns per thread block
+#define SWP_WIDTH 4          // number of columns per thread block
+#define HLASWP_COL_NTH 32    // threads per thread block for hlaswp_columnserial
 
 /******************************************************************************/
 // Applies the row interchanges of a panel to SWP_WIDTH columns.
@@ -112,6 +113,86 @@ magma_hlaswp_rowparallel_native(
     hlaswp_rowparallel_kernel
         <<< grid, height, shmem, queue->cuda_stream() >>>
         ( n, width, height, input, ldi, output, ldo, pivinfo );
+}
+
+
+/******************************************************************************/
+// Swaps the rows k1 to k2 (0-based) of the transposed matrix with rows
+// dipiv[k] - 1, one column of dA per thread: row i of the transposed
+// matrix is stored at dA + i*lda, as in zlaswp_columnserial_devfunc.
+// Rows are swapped in increasing order if k1 <= k2, else in decreasing order.
+__global__
+void hlaswp_columnserial_kernel(
+    int n, magmaHalf *dA, int lda,
+    int k1, int k2, const magma_int_t* dipiv)
+{
+    const int tid = threadIdx.x + blockDim.x*blockIdx.x;
+    if (tid >= n) return;
+
+    const int inc = (k1 <= k2 ? 1 : -1);
+    for (int i1 = k1; i1 != k2 + inc; i1 += inc) {
+        const int i2 = dipiv[i1] - 1;  // Fortran index
+        if (i2 != i1) {
+            const magmaHalf a1 = dA[size_t(i1)*lda + tid];
+            dA[size_t(i1)*lda + tid] = dA[size_t(i2)*lda + tid];
+            dA[size_t(i2)*lda + tid] = a1;
+        }
+    }
+}
+
+
+/***************************************************************************//**
+    Applies the row interchanges k1 to k2 in dipiv to the n columns of an FP16
+    matrix stored by rows, i.e., swaps the rows k1 and dipiv(k1) of A^T,
+    then k1+1 and dipiv(k1+1), ..., like magma_slaswp_columnserial.
+    Each thread swaps one column of the stored matrix.
+
+    Arguments
+    ---------
+    @param[in]
+    n       INTEGER
+            The number of entries in each row of the stored matrix.
+
+    @param[in,out]
+    dA      HALF array on the GPU, dimension (LDA,*)
+            Row i (1-based) of the stored matrix starts at dA + (i-1)*lda.
+
+    @param[in]
+    lda     INTEGER
+            The stride between rows of the stored matrix.  LDA >= N.
+
+    @param[in]
+    k1      INTEGER
+            The first element of dipiv to apply (1-based).
+
+    @param[in]
+    k2      INTEGER
+            The last element of dipiv to apply (1-based).
+            If k1 > k2, the interchanges are applied in reverse order.
+
+    @param[in]
+    dipiv   INTEGER array on the GPU, dimension (max(k1,k2))
+            The 1-based pivot indices.
+
+    @param[in]
+    queue   magma_queue_t
+            Queue to execute in.
+
+    @ingroup magma_laswp
+*******************************************************************************/
+extern "C" void
+magma_hlaswp_columnserial(
+    magma_int_t n, magmaHalf_ptr dA, magma_int_t lda,
+    magma_int_t k1, magma_int_t k2,
+    magma_int_t *dipiv, magma_queue_t queue)
+{
+    if (n <= 0 || k1 < 1 || k2 < 1) return;
+
+    dim3 threads( HLASWP_COL_NTH, 1, 1 );
+    dim3 grid( magma_ceildiv( n, HLASWP_COL_NTH ), 1, 1 );
+    hlaswp_columnserial_kernel
+        <<< grid, threads, 0, queue->cuda_stream() >>>
+        ( n, dA, lda, k1-1, k2-1, dipiv );
 }
 
 #endif // CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)

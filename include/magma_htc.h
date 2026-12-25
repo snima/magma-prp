@@ -148,6 +148,16 @@ magma_hgetf2_native_fused(
     magma_int_t *info, magma_queue_t queue );
 
 magma_int_t
+magma_dhgetrf_native(
+    magma_int_t m, magma_int_t n,
+    magmaDouble_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv,
+    magma_int_t *info );
+
+magma_int_t
+magma_get_dhgetrf_nb( magma_int_t m, magma_int_t n );
+
+magma_int_t
 magma_hgetrf_recpanel_native(
     magma_int_t m, magma_int_t n,
     magmaHalf_ptr dA, magma_int_t ldda,
@@ -232,6 +242,20 @@ magmablas_dtranspose_dp2hp_scaled(
     double *dwork, magma_queue_t queue );
 
 void
+magmablas_dtranspose_dp2hp_colscaled(
+    magma_int_t m, magma_int_t n,
+    const double  *dA, magma_int_t ldda,
+    magmaHalf  *dB, magma_int_t lddb,
+    double *dscale, magma_queue_t queue );
+
+void
+magmablas_htranspose_hp2dp_unscaled(
+    magma_int_t m, magma_int_t n,
+    const magmaHalf  *dA, magma_int_t ldda,
+    double  *dB, magma_int_t lddb,
+    const double *dscale, magma_int_t *dnonfinite, magma_queue_t queue );
+
+void
 magmablas_convert_hp2dp(
     magma_int_t m, magma_int_t n,
     const magmaHalf  *dA, magma_int_t ldda,
@@ -268,6 +292,12 @@ magma_hlaswp_rowparallel_native(
     magma_int_t k1, magma_int_t k2,
     magma_int_t *pivinfo,
     magma_queue_t queue );
+
+void
+magma_hlaswp_columnserial(
+    magma_int_t n, magmaHalf_ptr dA, magma_int_t lda,
+    magma_int_t k1, magma_int_t k2,
+    magma_int_t *dipiv, magma_queue_t queue );
 
 #ifdef __cplusplus
 }

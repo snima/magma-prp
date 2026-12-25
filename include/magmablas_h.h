@@ -49,6 +49,15 @@ magmablas_hlag2s_batched(
     magma_int_t batchCount, magma_queue_t queue );
 
 // =============================================================================
+// transpose
+void
+magmablas_htranspose(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_const_ptr dA,  magma_int_t ldda,
+    magmaHalf_ptr       dAT, magma_int_t lddat,
+    magma_queue_t queue );
+
+// =============================================================================
 // Level 3 BLAS (alphabetical order)
 void
 magma_hgemm(
