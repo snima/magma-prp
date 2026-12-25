@@ -828,6 +828,9 @@ lu = (
 	('testing_dgetrf_mpf_gpu',         '-c',  mn,   ''),
 	('testing_dhgetrf_gpu',            '-c2', n,    ''), # dhgetrf_native, FP16 factorization
 	('testing_dhgetrf_gpu',            '-c',  mn,   ''),
+	('testing_dhgetrf_gpu', '--version 5 -c2', n,    ''), # dhgetrf_native without dynamic scaling
+	('testing_dhgetrf_gpu', '--version 5 -c',  mn,   ''),
+	('testing_dhgetrf_gpu', '--version 4 --nb 16 -c', '-n 100', ''), # scaling also in the trailing matrix
 	('testing_zgetf2_gpu',             '-c',  n + tall,  ''),
 	('testing_zgetri_gpu',             '-c',  n,    ''),
 	('testing_zgetri_gpu', '--version 2 -c',  n,    ''),

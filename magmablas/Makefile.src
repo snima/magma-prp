@@ -27,6 +27,7 @@ hdr += \
 	$(cdir)/zgeqr2_batched_fused.cuh	\
 	$(cdir)/zunm2r_batched.cuh	\
 	$(cdir)/zgbtf2_devicefunc.cuh	\
+	$(cdir)/hgetrf_dynscale.cuh	\
 
 # alphabetic order by base name (ignoring precision)
 libmagma_src += \
@@ -279,6 +280,7 @@ libmagma_src += \
 	$(cdir)/htrtri_lower.cu		     \
 	$(cdir)/htrtri_upper.cu		     \
 	$(cdir)/hgetf2_native_kernel.cu	 \
+	$(cdir)/hgetrf_dynscale.cu	     \
 
 # aux files for mixed-precision POSV-IRGMRES
 libmagma_src += \

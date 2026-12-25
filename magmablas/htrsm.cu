@@ -20,6 +20,8 @@
 */
 #include <cuda.h>    // for CUDA_VERSION
 #include "magma_internal.h"
+#include "hgetrf_dynscale.h"
+#include "hgetrf_dynscale.cuh"
 
 #if CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)
 
@@ -28,6 +30,12 @@
 
 // number of unknowns that a thread keeps in registers
 #define HTRSM_IB    (16)
+
+// Position of a triangular solve in the block row that is solved with dynamic
+// scaling: the unknowns are first, ..., first+k-1 of the ib rows.
+typedef struct {
+    int ib, first;
+} htrsm_rows_t;
 
 /******************************************************************************/
 // Solves L*X = alpha*B by substitution, where L is k-by-k lower triangular,
@@ -53,11 +61,18 @@
 //       x = x - L(ii:ii+IB-1, 0:ii-1) * X(0:ii-1)   (X is read from dB)
 //       x = L(ii:ii+IB-1, ii:ii+IB-1) \ x
 //       B(ii:ii+IB-1) = x
+//
+// If DYNSCALE is true, the right-hand sides are scaled if they
+// could overflow; see magma_hgetrf_dynscale_trsm_native. The
+// test is made before x is stored in FP16. Until then, x is in FP32, where IB
+// steps cannot overflow.
+template<bool DYNSCALE>
 __global__ void
 htrsm_substitution_kernel(
         magma_diag_t diag, int k, int nrhs, float alpha,
         const magmaHalf *dL, ptrdiff_t incl_i, ptrdiff_t incl_j,
-        magmaHalf       *dB, ptrdiff_t incb_i, ptrdiff_t incb_j )
+        magmaHalf       *dB, ptrdiff_t incb_i, ptrdiff_t incb_j,
+        htrsm_rows_t rows, magma_hgetrf_dynscale_t state )
 {
     // sL is L, padded with the identity to a multiple of IB; the diagonal
     // of sL has the reciprocals of the diagonal of L
@@ -86,6 +101,15 @@ htrsm_substitution_kernel(
     const int jrhs = blockIdx.x*blockDim.x + threadIdx.x;
     if (jrhs >= nrhs) return;
     dB += jrhs*incb_j;
+
+    float bound = 0, sum = 0, step = 1;
+    if (DYNSCALE) {
+        bound = (rows.first == 0 ? state.dbound[jrhs] : state.drow[jrhs]);
+        if (rows.first > 0) {
+            sum  = state.dsum[jrhs];
+            step = state.dstep[jrhs];
+        }
+    }
 
     float x[HTRSM_IB];
     for (int ii = 0; ii < k; ii += HTRSM_IB) {
@@ -116,16 +140,51 @@ htrsm_substitution_kernel(
         #pragma unroll
         for (int j = 0; j < HTRSM_IB; j++) {
             const float *lj = sL + ii + (ii+j)*kpad;
-            const magmaHalf xj = __float2half_rn( x[j] * lj[j] );
-            x[j] = __half2float( xj );
+            const float     xj = x[j] * lj[j];
+            const magmaHalf hj = __float2half_rn( xj );
+            x[j] = (DYNSCALE && __hisinf( hj ) ? xj : __half2float( hj ));
             #pragma unroll
             for (int i = j+1; i < HTRSM_IB; i++) {
                 x[i] -= lj[i] * x[j];
             }
-            if (ii+j < k) {
-                dB[ (ii+j)*incb_i ] = xj;
+            if (! DYNSCALE && ii+j < k) {
+                dB[ (ii+j)*incb_i ] = hj;
             }
         }
+
+        if (DYNSCALE) {
+            #pragma unroll
+            for (int j = 0; j < HTRSM_IB; j++) {
+                sum += fabsf( x[j] );
+            }
+            if (bound + sum > HGETRF_MAX_BLOCK) {
+                // replace the bound by the largest entry of the rows that are left
+                const int done = ii + HTRSM_IB;
+                bound = amax_thread( rows.ib - rows.first - done, dB + done*incb_i, incb_i );
+                if (bound + sum > HGETRF_MAX_BLOCK && isfinite( bound + sum )) {
+                    // scale the column in the block row, and x
+                    const float s = pow2_to_one( bound + sum );
+                    scal_thread( rows.ib, s, dB - rows.first*incb_i, incb_i );
+                    #pragma unroll
+                    for (int j = 0; j < HTRSM_IB; j++) {
+                        x[j] *= s;
+                    }
+                    bound = bound*s + HGETRF_ETA_RANK1;
+                    sum   = sum*s + (rows.first + done)*HGETRF_ETA_RANK1;
+                    step *= s;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < HTRSM_IB; j++) {
+                if (ii+j < k) dB[ (ii+j)*incb_i ] = __float2half_rn( x[j] );
+            }
+        }
+    }
+
+    if (DYNSCALE) {
+        state.drow[jrhs]  = bound;
+        state.dsum[jrhs]  = sum;
+        state.dstep[jrhs] = step;
     }
 }
 
@@ -137,6 +196,7 @@ static void htrsm_substitution(
         float alpha,
         magmaHalf_const_ptr dA, magma_int_t ldda,
         magmaHalf_ptr       dB, magma_int_t lddb,
+        const htrsm_rows_t *rows, const magma_hgetrf_dynscale_t *state,
         magma_queue_t queue )
 {
     const magma_int_t k    = (side == MagmaLeft ? m : n);
@@ -165,21 +225,32 @@ static void htrsm_substitution(
     const int nthreads = (nrhs <= 512 ? 32 : 128);
     dim3 threads( nthreads );
     dim3 grid( magma_ceildiv( nrhs, nthreads ) );
-    htrsm_substitution_kernel
-        <<< grid, threads, 0, queue->cuda_stream() >>>
-        ( diag, k, nrhs, alpha, dA, inca_i, inca_j, dB, incb_i, incb_j );
+    if (state == NULL) {
+        const htrsm_rows_t no_rows = { 0, 0 };
+        const magma_hgetrf_dynscale_t no_state = { NULL, NULL, NULL, NULL, NULL, NULL };
+        htrsm_substitution_kernel<false>
+            <<< grid, threads, 0, queue->cuda_stream() >>>
+            ( diag, k, nrhs, alpha, dA, inca_i, inca_j, dB, incb_i, incb_j, no_rows, no_state );
+    }
+    else {
+        htrsm_substitution_kernel<true>
+            <<< grid, threads, 0, queue->cuda_stream() >>>
+            ( diag, k, nrhs, alpha, dA, inca_i, inca_j, dB, incb_i, incb_j, *rows, *state );
+    }
 }
 
 // Solves op(A)*X = alpha*B (side = MagmaLeft) or X*op(A) = alpha*B
 // (side = MagmaRight) in place. The triangular matrix is split in two halves:
 // one half is solved, the other right-hand side is updated with one
-// magma_hgemm, and the other half is solved.
+// magma_hgemm, and the other half is solved. If rows and state are not NULL, the
+// first unknowns must be solved first, see magma_hgetrf_dynscale_trsm_native.
 static void htrsm_recursive(
         magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
         magma_int_t m, magma_int_t n,
         float alpha,
         magmaHalf_const_ptr dA, magma_int_t ldda,
         magmaHalf_ptr       dB, magma_int_t lddb,
+        const htrsm_rows_t *rows, const magma_hgetrf_dynscale_t *state,
         magma_queue_t queue )
 {
     #define dA(i_, j_) (dA + (i_) + (j_)*ldda)
@@ -188,7 +259,7 @@ static void htrsm_recursive(
     // order of A
     const magma_int_t k = (side == MagmaLeft ? m : n);
     if (k <= HTRSM_STOP) {
-        htrsm_substitution( side, uplo, transA, diag, m, n, alpha, dA, ldda, dB, lddb, queue );
+        htrsm_substitution( side, uplo, transA, diag, m, n, alpha, dA, ldda, dB, lddb, rows, state, queue );
         return;
     }
 
@@ -198,6 +269,11 @@ static void htrsm_recursive(
     // split op(A) into 2-by-2 blocks; k1 is a multiple of HTRSM_STOP
     const magma_int_t k1 = magma_roundup( k/2, HTRSM_STOP );
     const magma_int_t k2 = k - k1;
+    htrsm_rows_t rows2 = { 0, 0 };  // for the second half
+    if (rows != NULL) {
+        rows2 = *rows;
+        rows2.first += k1;
+    }
     const bool notrans = (transA == MagmaNoTrans);
     const bool op_lower = ((uplo == MagmaLower) == notrans);  // op(A) is lower triangular
     magmaHalf_const_ptr opA12 = (notrans ? dA(0, k1) : dA(k1, 0));  // op(A)(0:k1-1, k1:k-1)
@@ -206,29 +282,29 @@ static void htrsm_recursive(
     if (side == MagmaLeft) {
         if (op_lower) {
             // X1 = op(A11) \ (alpha*B1);  B2 = alpha*B2 - op(A)21*X1;  X2 = op(A22) \ B2
-            htrsm_recursive( side, uplo, transA, diag, k1, n, alpha, dA, ldda, dB, lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, k1, n, alpha, dA, ldda, dB, lddb, rows, state, queue );
             magma_hgemm( transA, MagmaNoTrans, k2, n, k1, h_neg_one, opA21, ldda, dB, lddb, h_alpha, dB(k1,0), lddb, queue );
-            htrsm_recursive( side, uplo, transA, diag, k2, n, MAGMA_S_ONE, dA(k1,k1), ldda, dB(k1,0), lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, k2, n, MAGMA_S_ONE, dA(k1,k1), ldda, dB(k1,0), lddb, &rows2, state, queue );
         }
         else {
             // X2 first, then X1
-            htrsm_recursive( side, uplo, transA, diag, k2, n, alpha, dA(k1,k1), ldda, dB(k1,0), lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, k2, n, alpha, dA(k1,k1), ldda, dB(k1,0), lddb, &rows2, state, queue );
             magma_hgemm( transA, MagmaNoTrans, k1, n, k2, h_neg_one, opA12, ldda, dB(k1,0), lddb, h_alpha, dB, lddb, queue );
-            htrsm_recursive( side, uplo, transA, diag, k1, n, MAGMA_S_ONE, dA, ldda, dB, lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, k1, n, MAGMA_S_ONE, dA, ldda, dB, lddb, rows, state, queue );
         }
     }
     else {
         if (! op_lower) {
             // X1 = (alpha*B1) / op(A11);  B2 = alpha*B2 - X1*op(A)12;  X2 = B2 / op(A22)
-            htrsm_recursive( side, uplo, transA, diag, m, k1, alpha, dA, ldda, dB, lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, m, k1, alpha, dA, ldda, dB, lddb, rows, state, queue );
             magma_hgemm( MagmaNoTrans, transA, m, k2, k1, h_neg_one, dB, lddb, opA12, ldda, h_alpha, dB(0,k1), lddb, queue );
-            htrsm_recursive( side, uplo, transA, diag, m, k2, MAGMA_S_ONE, dA(k1,k1), ldda, dB(0,k1), lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, m, k2, MAGMA_S_ONE, dA(k1,k1), ldda, dB(0,k1), lddb, &rows2, state, queue );
         }
         else {
             // X2 first, then X1
-            htrsm_recursive( side, uplo, transA, diag, m, k2, alpha, dA(k1,k1), ldda, dB(0,k1), lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, m, k2, alpha, dA(k1,k1), ldda, dB(0,k1), lddb, &rows2, state, queue );
             magma_hgemm( MagmaNoTrans, transA, m, k1, k2, h_neg_one, dB(0,k1), lddb, opA21, ldda, h_alpha, dB, lddb, queue );
-            htrsm_recursive( side, uplo, transA, diag, m, k1, MAGMA_S_ONE, dA, ldda, dB, lddb, queue );
+            htrsm_recursive( side, uplo, transA, diag, m, k1, MAGMA_S_ONE, dA, ldda, dB, lddb, rows, state, queue );
         }
     }
 
@@ -298,7 +374,7 @@ extern "C" void magmablas_htrsm(
         return;
     }
 
-    htrsm_recursive( side, uplo, transA, diag, m, n, alpha, dA, ldda, dB, lddb, queue );
+    htrsm_recursive( side, uplo, transA, diag, m, n, alpha, dA, ldda, dB, lddb, NULL, NULL, queue );
 }
 
 /***************************************************************************//**
@@ -321,6 +397,80 @@ extern "C" void magmablas_htrsm_work(
         magma_queue_t queue )
 {
     magmablas_htrsm( side, uplo, transA, diag, m, n, alpha, dA, ldda, dB, lddb, queue );
+}
+
+/***************************************************************************//**
+    Purpose
+    -------
+    Solves for the block row U12 = L11^{-1} A12 of an LU factorization in FP16,
+    with column-wise dynamic scaling. L11 is unit lower triangular with entries
+    of absolute value at most 1, so all entries of column c, during the solve,
+    are at most
+        dbound[c] + sum_i |U12(i,c)|,
+    except for rounding. The solve computes the sums, and whenever this bound
+    exceeds HGETRF_MAX_BLOCK, it uses the largest entry in the remaining rows of
+    A12 in place of dbound[c]. If the bound is still too large, the column is
+    multiplied by a power of two, such that the bound is at most 1. So U12 is
+    finite, and nothing has to be computed again.
+
+    Only the block row is scaled here. The factor is returned in dstep[c]; the
+    other rows are scaled by magma_hgetrf_dynscale_panel_native or
+    magma_hgetrf_dynscale_trailing_native.
+
+    @param[in]
+    side    magma_side_t
+      -     = MagmaLeft:   dB holds A12, and dL holds L11.
+      -     = MagmaRight:  dB holds A12^T, and dL holds L11^T.
+
+    @param[in]
+    ib      INTEGER
+            The order of L11.  IB <= HGETRF_DYNSCALE_NB.
+
+    @param[in]
+    n       INTEGER
+            The number of columns of A12.
+
+    @param[in]
+    dL      HALF array on the GPU, dimension (LDDL,IB).
+
+    @param[in]
+    lddl    INTEGER
+            The leading dimension of the array dL.
+
+    @param[in,out]
+    dB      HALF array on the GPU, dimension (LDDB,N), or (LDDB,IB) if
+            SIDE = MagmaRight. On exit, U12 or U12^T.
+
+    @param[in]
+    lddb    INTEGER
+            The leading dimension of the array dB.
+
+    @param[in,out]
+    state   On entry, dbound has bounds for the rows from A12 on.
+            On exit, dsum[c] is the sum of the absolute values of column c of
+            U12, and dstep[c] is the factor of column c.
+
+    @param[in]
+    queue   magma_queue_t
+            Queue to execute in.
+*******************************************************************************/
+extern "C" void
+magma_hgetrf_dynscale_trsm_native(
+    magma_side_t side, magma_int_t ib, magma_int_t n,
+    magmaHalf_const_ptr dL, magma_int_t lddl,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magma_hgetrf_dynscale_t state, magma_queue_t queue )
+{
+    if (ib <= 0 || n <= 0) return;
+    const htrsm_rows_t rows = { (int) ib, 0 };
+    if (side == MagmaLeft) {
+        htrsm_recursive( MagmaLeft, MagmaLower, MagmaNoTrans, MagmaUnit, ib, n,
+                         MAGMA_S_ONE, dL, lddl, dB, lddb, &rows, &state, queue );
+    }
+    else {
+        htrsm_recursive( MagmaRight, MagmaUpper, MagmaNoTrans, MagmaUnit, n, ib,
+                         MAGMA_S_ONE, dL, lddl, dB, lddb, &rows, &state, queue );
+    }
 }
 
 #endif // CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)

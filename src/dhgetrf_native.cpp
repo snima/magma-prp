@@ -12,6 +12,7 @@
 */
 #include "magma_internal.h"
 #include "batched_kernel_param.h"
+#include "hgetrf_dynscale.h"
 
 // Indices refer to the original (untransposed) matrix A; dAT holds A^T in FP16.
 #define dAT(i_, j_) (dAT + (size_t)(i_)*lddat + (j_))
@@ -19,7 +20,7 @@
 /***************************************************************************//**
     Purpose
     -------
-    DHGETRF_NATIVE computes an LU factorization of a general M-by-N double
+    DHGETRF_EXPERT_NATIVE computes an LU factorization of a general M-by-N double
     precision matrix A using partial pivoting with row interchanges, on the
     GPU only. The factorization itself is done in half precision (FP16);
     the input and the factors are stored in double precision.
@@ -44,8 +45,25 @@
     after the scaling are lost.
 
     The entries can still grow during the elimination, and overflow in FP16.
-    This is not prevented, but it is reported in INFO: all entries of the
-    factors are checked when they are converted to FP64.
+    If DYNSCALE = MagmaFalse, this is not prevented, but it is reported in INFO:
+    all entries of the factors are checked when they are converted to FP64.
+
+    If DYNSCALE = MagmaTrue, column-wise dynamic scaling avoids the overflow
+    (Algorithm 5 of the second reference below). The growth is followed during
+    the factorization: before each update, the entries of each column after the
+    update are bounded in FP32, using |L| <= 1. If the bound exceeds 60000
+    (rank-1 updates in the panel) or 32768 (triangular solves and block
+    updates), it is computed again from the largest entry of the column, and if
+    it is still too large, the column is multiplied by a power of two before the
+    update. All factors are included in the final unscaling of U. Nothing is
+    computed twice, and all decisions are made on the GPU. If no column is
+    scaled, the result is the same as with DYNSCALE = MagmaFalse.
+
+    The dynamic scaling is meant to give finite factors, not accurate ones: in a
+    column that is multiplied by a small factor, small entries underflow. If a
+    column grows by more than about 2^{30}, all of it can become zero; this
+    gives a zero U(i,i), reported in INFO, or a factorization that is useless as
+    a preconditioner. The caller should still check the residual.
 
     This is the right-looking Level 3 BLAS version of the algorithm. Each
     panel is factored by magma_hgetrf_recpanel_native.
@@ -77,6 +95,16 @@
             The pivot indices; for 1 <= i <= min(M,N), row i of the
             matrix was interchanged with row IPIV(i).
 
+    @param[in]
+    nb      INTEGER
+            The panel width; if NB <= 0, magma_get_dhgetrf_nb is used.
+            With DYNSCALE = MagmaTrue, at most 1024 is used.
+
+    @param[in]
+    dynscale  magma_bool_t
+      -     = MagmaTrue:   use column-wise dynamic scaling against overflow
+      -     = MagmaFalse:  do not use it
+
     @param[out]
     info    INTEGER
       -     = 0:  successful exit
@@ -102,7 +130,9 @@
     Supercomputing, vol. 81, art. 87, 2025.
     https://doi.org/10.1007/s11227-024-06523-w
 
-    Power-of-two scaling for LU factorization in FP16 is studied in:
+    The column-wise dynamic scaling is Algorithm 5 (predictive pre-update
+    scaling) of the following paper, except that the largest entry of a column
+    is computed only if the bound is too large, not after each update:
     N. Sahraneshinsamani, J. I. Aliaga, S. Catalan, and J. R. Herrero,
     "Pivoting and Scaling Policies for Half-Precision LU Factorization,"
     ACM Transactions on Mathematical Software, 2026.
@@ -111,10 +141,11 @@
     @ingroup magma_getrf
 *******************************************************************************/
 extern "C" magma_int_t
-magma_dhgetrf_native(
+magma_dhgetrf_expert_native(
     magma_int_t m, magma_int_t n,
     magmaDouble_ptr dA, magma_int_t ldda,
     magma_int_t *ipiv,
+    magma_int_t nb, magma_bool_t dynscale,
     magma_int_t *info )
 {
     const magmaHalf h_one     = (magmaHalf)  1.0f;
@@ -127,6 +158,8 @@ magma_dhgetrf_native(
         *info = -2;
     } else if (ldda < max(1,m)) {
         *info = -4;
+    } else if (dynscale != MagmaTrue && dynscale != MagmaFalse) {
+        *info = -7;
     }
 
     if (*info != 0) {
@@ -145,13 +178,17 @@ magma_dhgetrf_native(
     }
 
     const magma_int_t minmn  = min(m, n);
-    const magma_int_t nb     = min(minmn, magma_get_dhgetrf_nb(m, n));
+    nb = min(minmn, (nb > 0 ? nb : magma_get_dhgetrf_nb(m, n)));
+    if (dynscale == MagmaTrue) {
+        nb = min(nb, HGETRF_DYNSCALE_NB);
+    }
     const magma_int_t lddat  = magma_roundup(n, 32);
     const magma_int_t ldp    = magma_roundup(m, 32);
     const magma_int_t lddx   = magma_roundup(n, 32);
     const magma_int_t lddinv = magma_roundup(nb, 128) * 128;
 
     magmaHalf_ptr dAT = NULL, dpanel = NULL, dinvA = NULL, dX = NULL;
+    float *dfwork = NULL;
     magmaDouble_ptr dscale = NULL;
     magma_int_t *diwork = NULL;
     magma_device_t cdev;
@@ -165,7 +202,8 @@ magma_dhgetrf_native(
         MAGMA_SUCCESS != magma_malloc( (void**)&dAT, size_t(lddat) * m * sizeof(magmaHalf) ) ||
         MAGMA_SUCCESS != magma_malloc( (void**)&dpanel, size_t(ldp) * nb * sizeof(magmaHalf) ) ||
         MAGMA_SUCCESS != magma_malloc( (void**)&dinvA, size_t(lddinv) * sizeof(magmaHalf) ) ||
-        MAGMA_SUCCESS != magma_malloc( (void**)&dX, size_t(lddx) * nb * sizeof(magmaHalf) )) {
+        MAGMA_SUCCESS != magma_malloc( (void**)&dX, size_t(lddx) * nb * sizeof(magmaHalf) ) ||
+        (dynscale == MagmaTrue && MAGMA_SUCCESS != magma_smalloc( &dfwork, 6*n + nb ))) {
         *info = MAGMA_ERR_DEVICE_ALLOC;
         goto cleanup;
     }
@@ -188,12 +226,32 @@ magma_dhgetrf_native(
         //   dAT --magmablas_htranspose_hp2dp_unscaled--> dA (FP64);
         //       column k of U is divided by dscale[k], exactly; L is unchanged
         //
+        // With dynamic scaling, in addition (the factors are recorded in dscale):
+        //   panel:   magma_hgetrf_recpanel_dynscale_native scales columns of
+        //            dpanel; dfac holds the factors, that are then applied to
+        //            the rows above the panel, A(0:j-1, j:j+ib-1)
+        //   htrsm:   scales columns of A(0:m-1, j+ib:n-1) if U12 could overflow
+        //   before hgemm: scales these columns if A22 could overflow
+        //   after hgemm:  computes the bounds again, from A22, if they are large
+        //
         // diwork: pivinfo (m), dipiv (minmn), dinfo (1), dnonfinite (1)
+        // dfwork: dbound (n), dsum (n), drow (n), dstep (n), dwork (2*n), dfac (nb)
         magma_int_t *dipivinfo  = diwork;
         magma_int_t *dipiv      = diwork + m;
         magma_int_t *dinfo      = dipiv + minmn;
         magma_int_t *dnonfinite = dinfo + 1;
+        float *dbound = dfwork;
+        float *dsum   = dbound + n;
+        float *drow   = dsum + n;
+        float *dstep  = drow + n;
+        float *dwork  = dstep + n;
+        float *dfac   = dwork + 2*n;
         magma_memset_async( dinfo, 0, 2*sizeof(magma_int_t), queue );
+        if (dynscale == MagmaTrue) {
+            // the entries of the scaled matrix are at most 1
+            magmablas_slaset( MagmaFull, n, 1, MAGMA_S_ONE, MAGMA_S_ONE, dbound, n, queue );
+            magma_memset_async( dwork, 0xff, n*sizeof(float), queue );
+        }
         magmablas_dtranspose_dp2hp_colscaled( m, n, dA, ldda, dAT, lddat, dscale, queue );
 
         for (magma_int_t j = 0; j < minmn; j += nb) {
@@ -202,8 +260,16 @@ magma_dhgetrf_native(
 
             // factor the panel A(j:m, j:next) with partial pivoting
             magmablas_htranspose( ib, m-j, dAT(j,j), lddat, dpanel, ldp, queue );
-            *info = magma_hgetrf_recpanel_native( m-j, ib, dpanel, ldp, dipiv+j, dipivinfo, dinfo, j,
-                                                  dinvA, dX, queue, queue );
+            if (dynscale == MagmaFalse) {
+                *info = magma_hgetrf_recpanel_native( m-j, ib, dpanel, ldp, dipiv+j, dipivinfo, dinfo, j,
+                                                      dinvA, dX, queue, queue );
+            }
+            else {
+                magma_hgetrf_dynscale_t state = { dbound+j, dsum+j, drow+j, dstep+j, dfac, NULL };
+                magmablas_slaset( MagmaFull, ib, 1, MAGMA_S_ONE, MAGMA_S_ONE, dfac, ib, queue );
+                *info = magma_hgetrf_recpanel_dynscale_native( m-j, ib, dpanel, ldp, dipiv+j, dipivinfo,
+                                                               dinfo, j, state, queue );
+            }
             if (*info != 0) {
                 break;
             }
@@ -213,19 +279,38 @@ magma_dhgetrf_native(
             magma_hlaswp_columnserial( n, dAT, lddat, j+1, next, dipiv, queue );
             magmablas_htranspose( m-j, ib, dpanel, ldp, dAT(j,j), lddat, queue );
 
+            if (dynscale == MagmaTrue) {
+                // the rows above the panel get the factors of the panel columns
+                magma_hgetrf_scale_columns_native( j, ib, dAT(0,j), lddat, dfac, dscale+j, NULL, queue );
+            }
+
             // solve for the block row of U, then update the trailing matrix
             if (n > next) {
-                magmablas_htrsm_work( MagmaRight, MagmaUpper, MagmaNoTrans, MagmaUnit,
-                                      n-next, ib,
-                                      MAGMA_S_ONE, dAT(j, j   ), lddat,
-                                                   dAT(j, next), lddat,
-                                      dX, lddx, 1, dinvA, lddinv, queue );
+                if (dynscale == MagmaFalse) {
+                    magmablas_htrsm_work( MagmaRight, MagmaUpper, MagmaNoTrans, MagmaUnit,
+                                          n-next, ib,
+                                          MAGMA_S_ONE, dAT(j, j   ), lddat,
+                                                       dAT(j, next), lddat,
+                                          dX, lddx, 1, dinvA, lddinv, queue );
+                }
+                else {
+                    magma_hgetrf_dynscale_t state = { dbound+next, dsum+next, drow+next, dstep+next, NULL, dscale+next };
+                    magma_hgetrf_dynscale_trsm_native( MagmaRight, ib, n-next, dAT(j,j), lddat,
+                                                       dAT(j,next), lddat, state, queue );
+                    magma_hgetrf_dynscale_trailing_native( m, n-next, j, ib, dAT(0,next), lddat,
+                                                           dwork, state, queue );
+                }
                 if (m > next) {
                     magma_hgemm( MagmaNoTrans, MagmaNoTrans,
                                  n-next, m-next, ib,
                                  h_neg_one, dAT(j,    next), lddat,
                                             dAT(next, j   ), lddat,
                                  h_one,     dAT(next, next), lddat, queue );
+                    if (dynscale == MagmaTrue) {
+                        magma_hgetrf_dynscale_t state = { dbound+next, dsum+next, drow+next, dstep+next, NULL, dscale+next };
+                        magma_hgetrf_dynscale_bounds_native( m-next, n-next, dAT(next,next), lddat,
+                                                             dwork, state, queue );
+                    }
                 }
             }
         }
@@ -244,6 +329,7 @@ magma_dhgetrf_native(
 cleanup:
     magma_queue_destroy( queue );
     magma_free( diwork );
+    magma_free( dfwork );
     magma_free( dX );
     magma_free( dinvA );
     magma_free( dpanel );
@@ -254,3 +340,27 @@ cleanup:
 }
 
 #undef dAT
+
+
+/***************************************************************************//**
+    Purpose
+    -------
+    DHGETRF_NATIVE computes an LU factorization of a general M-by-N double
+    precision matrix A in FP16, on the GPU only. It is magma_dhgetrf_expert_native
+    with the default panel width and with column-wise dynamic scaling against
+    overflow; the other arguments are the same. The scaling can be switched off
+    in magma_dhgetrf_expert_native. The factors can be inaccurate if columns had
+    to be scaled, so the caller should check the residual.
+
+    @see magma_dhgetrf_expert_native
+    @ingroup magma_getrf
+*******************************************************************************/
+extern "C" magma_int_t
+magma_dhgetrf_native(
+    magma_int_t m, magma_int_t n,
+    magmaDouble_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv,
+    magma_int_t *info )
+{
+    return magma_dhgetrf_expert_native( m, n, dA, ldda, ipiv, 0, MagmaTrue, info );
+}

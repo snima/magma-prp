@@ -55,7 +55,10 @@ single (s), double (d), single-complex (c), double-complex (z).
         (Universitat Jaume I), and José R. Herrero (Universitat Politècnica de Catalunya)
       - magma_dhgetrf_native factors a column-scaled FP16 copy of the matrix with
         partial pivoting, on the GPU only, and returns the factors in double precision.
-        The factors have FP16 accuracy.
+        The factors have FP16 accuracy. With column-wise dynamic scaling, columns that
+        would overflow are scaled by powers of two during the factorization.
+      - In magma_dhgetrf_expert_native, the panel width can be set, and the dynamic
+        scaling can be switched off; overflow in FP16 is then reported in info.
       - New FP16 routines: magmablas_htranspose, magma_hlaswp_columnserial
 
 2.10.0 - Feb 23, 2026

@@ -14,6 +14,7 @@
        FP16 version of the recursive native panel in zgetrf_panel_native.cpp.
 */
 #include "magma_internal.h"
+#include "hgetrf_dynscale.h"
 
 #define dA(i_, j_)  (dA + (i_) + (size_t)(j_)*ldda)
 
@@ -32,6 +33,11 @@
 //
 // The data stay in the FP16 panel in global memory; there is no host
 // synchronization.
+//
+// If state is not NULL, columns that could overflow are multiplied by powers of
+// two: before each rank-1 update in the leaf, during step 3, and before step 4.
+// This is done for the whole column, including the k rows of the full panel that
+// are above A11 and A12.
 static magma_int_t
 hgetrf_recpanel_native(
     magma_int_t m, magma_int_t n, magma_int_t recnb,
@@ -39,33 +45,49 @@ hgetrf_recpanel_native(
     magma_int_t *dipiv, magma_int_t *dipivinfo,
     magma_int_t *dinfo, magma_int_t gbstep,
     magmaHalf_ptr dinvA, magmaHalf_ptr dX,
+    const magma_hgetrf_dynscale_t *state, magma_int_t k,
     magma_queue_t queue )
 {
     const magmaHalf h_one     = __float2half_rn( MAGMA_S_ONE );
     const magmaHalf h_neg_one = __float2half_rn( MAGMA_S_NEG_ONE );
 
     if (n <= recnb) {
+        if (state != NULL) {
+            return magma_hgetf2_native_fused_dynscale( m, n, dA, ldda, dipiv, gbstep, dipivinfo, dinfo,
+                                                       state->dbound, state->dfac, k, queue );
+        }
         return magma_hgetf2_native_fused( m, n, dA, ldda, dipiv, gbstep, dipivinfo, dinfo, queue );
     }
 
     magma_int_t n1 = n / 2;
     magma_int_t n2 = n - n1;
     magma_int_t status;
+    magma_hgetrf_dynscale_t state2;     // for the right half
+    if (state != NULL) {
+        state2 = magma_hgetrf_dynscale_offset( *state, n1 );
+    }
 
     // factor the left half
     status = hgetrf_recpanel_native( m, n1, recnb, dA(0,0), ldda, dipiv, dipivinfo,
-                                     dinfo, gbstep, dinvA, dX, queue );
+                                     dinfo, gbstep, dinvA, dX, state, k, queue );
     if (status != 0) return status;
 
     // update the right half
     setup_pivinfo( dipivinfo, dipiv, m, n1, queue );
     magma_hlaswp_rowparallel_native( n2, dA(0,n1), ldda, dA(0,n1), ldda, 0, n1, dipivinfo, queue );
-    magmablas_htrsm_work( MagmaLeft, MagmaLower, MagmaNoTrans, MagmaUnit,
-                          n1, n2, MAGMA_S_ONE,
-                          dA(0,0),  ldda,
-                          dA(0,n1), ldda,
-                          dX, magma_roundup(n1, 32), 1,
-                          dinvA, magma_roundup(n1, 128)*128, queue );
+    if (state == NULL) {
+        magmablas_htrsm_work( MagmaLeft, MagmaLower, MagmaNoTrans, MagmaUnit,
+                              n1, n2, MAGMA_S_ONE,
+                              dA(0,0),  ldda,
+                              dA(0,n1), ldda,
+                              dX, magma_roundup(n1, 32), 1,
+                              dinvA, magma_roundup(n1, 128)*128, queue );
+    }
+    else {
+        magma_hgetrf_dynscale_trsm_native( MagmaLeft, n1, n2, dA(0,0), ldda, dA(0,n1), ldda,
+                                           state2, queue );
+        magma_hgetrf_dynscale_panel_native( k+m, n2, k, n1, dA(0,n1) - k, ldda, state2, queue );
+    }
     magma_hgemm( MagmaNoTrans, MagmaNoTrans, m-n1, n2, n1,
                  h_neg_one, dA(n1,0),  ldda,
                             dA(0,n1),  ldda,
@@ -73,7 +95,8 @@ hgetrf_recpanel_native(
 
     // factor the right half
     status = hgetrf_recpanel_native( m-n1, n2, recnb, dA(n1,n1), ldda, dipiv+n1, dipivinfo,
-                                     dinfo, gbstep+n1, dinvA, dX, queue );
+                                     dinfo, gbstep+n1, dinvA, dX,
+                                     (state == NULL ? NULL : &state2), k+n1, queue );
     if (status != 0) return status;
 
     // apply the pivots of the right half to the left half
@@ -200,7 +223,7 @@ magma_hgetrf_recpanel_native(
     }
 
     arginfo = hgetrf_recpanel_native( m, n, recnb, dA, ldda, dipiv, dipivinfo,
-                                      dinfo, gbstep, dinvA, dX, queue );
+                                      dinfo, gbstep, dinvA, dX, NULL, 0, queue );
 
     if (fence != NULL) {
         magma_event_record( fence, queue );
@@ -208,4 +231,36 @@ magma_hgetrf_recpanel_native(
         magma_event_destroy( fence );
     }
     return arginfo;
+}
+
+
+/***************************************************************************//**
+    Purpose
+    -------
+    magma_hgetrf_recpanel_dynscale_native is magma_hgetrf_recpanel_native with
+    column-wise dynamic scaling: columns that could overflow are multiplied by
+    powers of two, see control/hgetrf_dynscale.h.
+
+    state has the bounds for the columns of the panel on entry. On exit, column
+    c of the panel holds the factors of the input column times the factor that
+    has been multiplied into state.dfac[c]. dinvA and dX are not needed.
+
+    This is an internal routine of magma_dhgetrf_expert_native.
+
+    @see magma_hgetrf_recpanel_native
+    @ingroup magma_getrf_panel
+*******************************************************************************/
+extern "C" magma_int_t
+magma_hgetrf_recpanel_dynscale_native(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t *dipiv, magma_int_t *dipivinfo,
+    magma_int_t *dinfo, magma_int_t gbstep,
+    magma_hgetrf_dynscale_t state, magma_queue_t queue )
+{
+    if (m == 0 || n == 0) return 0;
+
+    const magma_int_t recnb = min( 64, magma_getdevice_multiprocessor_count() );
+    return hgetrf_recpanel_native( m, n, recnb, dA, ldda, dipiv, dipivinfo,
+                                   dinfo, gbstep, NULL, NULL, &state, 0, queue );
 }

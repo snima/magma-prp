@@ -155,6 +155,14 @@ magma_dhgetrf_native(
     magma_int_t *info );
 
 magma_int_t
+magma_dhgetrf_expert_native(
+    magma_int_t m, magma_int_t n,
+    magmaDouble_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv,
+    magma_int_t nb, magma_bool_t dynscale,
+    magma_int_t *info );
+
+magma_int_t
 magma_get_dhgetrf_nb( magma_int_t m, magma_int_t n );
 
 magma_int_t

@@ -19,6 +19,7 @@
 #include "sync.cuh"
 #include "atomics.cuh"
 #include "batched_kernel_param.h"
+#include "hgetrf_dynscale.h"
 
 #if CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)
 
@@ -57,6 +58,16 @@
     it is scaled (step b), and again at the end, after the row swaps of the
     later steps; the last column is written once. Column i of L is read
     from global memory by all blocks to its right.
+
+    If DYNSCALE is true, each block also keeps, in FP32, a bound c on the entries
+    of its column that are not yet factored. Since |L| <= 1, step i gives at
+    most (1+u)^2 (c + |U(i,b)|) + 2^-24. If that exceeds HGETRF_MAX_RANK1,
+    c is replaced by the largest entry of the column, and if it is still too
+    large, the column is multiplied by a power of two before the update. The
+    factor is multiplied into dfac[b], and is also applied to the nabove rows
+    of the column above the panel. The column is searched only if the first
+    test fails, so usually the scaling costs one comparison per step.
+    dbound[b] is the bound at entry.
 */
 
 // =============================================================================
@@ -75,13 +86,16 @@ hgetf2_native_init_kernel( magma_int_t n, int npages, magma_int_t *ipiv, int* up
 
 // =============================================================================
 // the main kernel
-template<int TX, int NPAGES>
-__global__ void
+// __launch_bounds__ limits the registers, such that TX threads per block can
+// always be launched; otherwise, the kernels with DYNSCALE and many pages cannot.
+template<int TX, int NPAGES, bool DYNSCALE>
+__global__ __launch_bounds__(TX) void
 hgetf2_native_kernel( magma_int_t m, magma_int_t n,
                       magmaHalf_ptr dA, magma_int_t ldda,
                       volatile magma_int_t *ipiv, int gbstep,
                       volatile int* update_flag,
-                      volatile magma_int_t *info)
+                      volatile magma_int_t *info,
+                      const float *dbound, float *dfac, int nabove)
 {
 #if defined(MAGMA_HAVE_CUDA) || defined(MAGMA_HAVE_HIP)
     const int tx  = threadIdx.x;
@@ -98,6 +112,9 @@ hgetf2_native_kernel( magma_int_t m, magma_int_t n,
     __shared__ half sabs[ TX ];
     __shared__ int smax_id[ TX ];
     __shared__ half sreg;
+
+    float bound = (DYNSCALE ? dbound[bx] : 0.0f);
+    float fac   = 1.0f;
 
     // read
     dA += bx * ldda + tx;
@@ -265,6 +282,42 @@ hgetf2_native_kernel( magma_int_t m, magma_int_t n,
             __syncthreads();
 
             half reg = sreg;
+            if(DYNSCALE){
+                const float grow = (1.0f + HGETRF_U16) * (1.0f + HGETRF_U16);
+                float next = grow * (bound + fabsf(__half2float(reg))) + HGETRF_ETA_RANK1;
+                if(next > HGETRF_MAX_RANK1){
+                    // largest entry of the rows below i
+                    rx_abs = (tx > i) ? __habs(rA[0]) : __float2half(0.0);
+                    #pragma unroll
+                    for(int j = 1; j < NPAGES; j++){
+                        if( __hgt(__habs(rA[j]), rx_abs) ) rx_abs = __habs(rA[j]);
+                    }
+                    sabs[ tx ] = rx_abs;
+                    __syncthreads();
+                    bound = 0.0f;
+                    for(int j = 0; j < TX; j++){
+                        bound = fmaxf(bound, __half2float(sabs[j]));
+                    }
+                    __syncthreads();
+                    next = grow * (bound + fabsf(__half2float(reg))) + HGETRF_ETA_RANK1;
+                    if(next > HGETRF_MAX_RANK1 && isfinite(next)){
+                        // scale the column, so that the bound is at most 1
+                        int e;
+                        frexpf(bound + fabsf(__half2float(reg)), &e);
+                        const float s  = ldexpf(1.0f, -e);
+                        const half  hs = __float2half(s);   // exact, s >= 2^-17
+                        #pragma unroll
+                        for(int j = 0; j < NPAGES; j++){
+                            rA[j] = __hmul(rA[j], hs);
+                        }
+                        reg   = __hmul(reg, hs);
+                        fac  *= s;
+                        bound = bound * s + HGETRF_ETA_RANK1;
+                        next  = grow * (bound + fabsf(__half2float(reg))) + HGETRF_ETA_RANK1;
+                    }
+                }
+                bound = next;
+            }
             if( NPAGES == 1){
                 if(tx > i && tx < m_){
                     rA[0] -= __hmul(da[ i * ldda + tx ], reg);
@@ -297,27 +350,194 @@ hgetf2_native_kernel( magma_int_t m, magma_int_t n,
         }
     }
 
+    if(DYNSCALE && fac != 1.0f){
+        // the rows of this column above the panel; dA points to row tx
+        for(int i = tx; i < nabove; i += TX){
+            dA[ i - nabove - tx ] = __float2half(__half2float(dA[ i - nabove - tx ]) * fac);
+        }
+        if(tx == 0) dfac[bx] *= fac;
+    }
+
 #endif    // MAGMA_HAVE_CUDA || MAGMA_HAVE_HIP
 }
 
 /******************************************************************************/
-template<int TX, int NPAGES>
+template<int TX, int NPAGES, bool DYNSCALE>
 static magma_int_t
 hgetf2_native_kernel_driver(
     magma_int_t m, magma_int_t n,
     magmaHalf_ptr dA, magma_int_t ldda,
     magma_int_t *ipiv, int gbstep,
     int *update_flag,
-    magma_int_t *info, magma_int_t shmem, magma_queue_t queue )
+    magma_int_t *info,
+    const float *dbound, float *dfac, int nabove,
+    magma_int_t shmem, magma_queue_t queue )
 {
     dim3 grid(n, 1, 1);
     dim3 threads(TX, 1, 1);
-    void *kernel_args[] = {&m, &n, &dA, &ldda, &ipiv, &gbstep, &update_flag, &info};
+    void *kernel_args[] = {&m, &n, &dA, &ldda, &ipiv, &gbstep, &update_flag, &info,
+                           &dbound, &dfac, &nabove};
     cudaError_t e = cudaLaunchKernel(
-                        (void*)hgetf2_native_kernel<TX, NPAGES>,
+                        (void*)hgetf2_native_kernel<TX, NPAGES, DYNSCALE>,
                         grid, threads, kernel_args, shmem, queue->cuda_stream() );
     return (e == cudaSuccess) ? 0 : -100;
 }
+
+/******************************************************************************/
+// Checks the arguments and launches the kernel for the number of pages.
+template<bool DYNSCALE>
+static magma_int_t
+hgetf2_native_fused(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv, magma_int_t gbstep,
+    magma_int_t *flags,
+    magma_int_t *info,
+    const float *dbound, float *dfac, magma_int_t nabove_,
+    magma_queue_t queue )
+{
+    magma_int_t arginfo = 0;
+    const magma_int_t ntx = HGETF2_FUSED_NTH;
+
+    if (m < 0 || m < n) {
+        arginfo = -1;
+    }
+    else if (n < 0 || n > min(ntx, magma_getdevice_multiprocessor_count())) {
+        arginfo = -2;
+    }
+    else if (ldda < max(1, m)) {
+        arginfo = -4;
+    }
+
+    if (arginfo != 0) {
+        magma_xerbla( (DYNSCALE ? "magma_hgetf2_native_fused_dynscale" : "magma_hgetf2_native_fused"), -(arginfo) );
+        return arginfo;
+    }
+
+    if (m == 0 || n == 0) return 0;
+    if (m > HGETF2_FUSED_MAX_M) return MAGMA_ERR_NOT_SUPPORTED;
+
+    const magma_int_t npages = magma_ceildiv(m, ntx);
+    int igbstep = (int)gbstep;
+    int nabove  = (int)nabove_;
+
+    // As a safeguard against more than one block per multiprocessor,
+    // each block asks for half of the shared memory per block as dynamic
+    // shared memory, in addition to its static shared memory.
+    magma_int_t shmem = magma_getdevice_shmem_block() / 2;
+    int *update_flag = (int*) flags;    // update_flag is an int, not magma_int_t
+    // one variable as the launch size, as in zgetf2_native_kernel.cu (a comma
+    // inside <<< >>> is not translated correctly by hipify)
+    const magma_int_t max_n_npages = max(n, npages);
+    hgetf2_native_init_kernel<<< 1, max_n_npages, 0, queue->cuda_stream() >>>( n, npages, ipiv, update_flag);
+
+    // The case statement covers up to ( HGETF2_FUSED_MAX_M / ntx )
+    switch(npages) {
+        case   1: arginfo = hgetf2_native_kernel_driver< ntx,   1, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   2: arginfo = hgetf2_native_kernel_driver< ntx,   2, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   3: arginfo = hgetf2_native_kernel_driver< ntx,   3, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   4: arginfo = hgetf2_native_kernel_driver< ntx,   4, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   5: arginfo = hgetf2_native_kernel_driver< ntx,   5, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   6: arginfo = hgetf2_native_kernel_driver< ntx,   6, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   7: arginfo = hgetf2_native_kernel_driver< ntx,   7, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   8: arginfo = hgetf2_native_kernel_driver< ntx,   8, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case   9: arginfo = hgetf2_native_kernel_driver< ntx,   9, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  10: arginfo = hgetf2_native_kernel_driver< ntx,  10, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  11: arginfo = hgetf2_native_kernel_driver< ntx,  11, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  12: arginfo = hgetf2_native_kernel_driver< ntx,  12, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  13: arginfo = hgetf2_native_kernel_driver< ntx,  13, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  14: arginfo = hgetf2_native_kernel_driver< ntx,  14, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  15: arginfo = hgetf2_native_kernel_driver< ntx,  15, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  16: arginfo = hgetf2_native_kernel_driver< ntx,  16, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  17: arginfo = hgetf2_native_kernel_driver< ntx,  17, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  18: arginfo = hgetf2_native_kernel_driver< ntx,  18, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  19: arginfo = hgetf2_native_kernel_driver< ntx,  19, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  20: arginfo = hgetf2_native_kernel_driver< ntx,  20, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  21: arginfo = hgetf2_native_kernel_driver< ntx,  21, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  22: arginfo = hgetf2_native_kernel_driver< ntx,  22, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  23: arginfo = hgetf2_native_kernel_driver< ntx,  23, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  24: arginfo = hgetf2_native_kernel_driver< ntx,  24, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  25: arginfo = hgetf2_native_kernel_driver< ntx,  25, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  26: arginfo = hgetf2_native_kernel_driver< ntx,  26, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  27: arginfo = hgetf2_native_kernel_driver< ntx,  27, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  28: arginfo = hgetf2_native_kernel_driver< ntx,  28, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  29: arginfo = hgetf2_native_kernel_driver< ntx,  29, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  30: arginfo = hgetf2_native_kernel_driver< ntx,  30, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  31: arginfo = hgetf2_native_kernel_driver< ntx,  31, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  32: arginfo = hgetf2_native_kernel_driver< ntx,  32, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  33: arginfo = hgetf2_native_kernel_driver< ntx,  33, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  34: arginfo = hgetf2_native_kernel_driver< ntx,  34, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  35: arginfo = hgetf2_native_kernel_driver< ntx,  35, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  36: arginfo = hgetf2_native_kernel_driver< ntx,  36, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  37: arginfo = hgetf2_native_kernel_driver< ntx,  37, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  38: arginfo = hgetf2_native_kernel_driver< ntx,  38, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  39: arginfo = hgetf2_native_kernel_driver< ntx,  39, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  40: arginfo = hgetf2_native_kernel_driver< ntx,  40, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  41: arginfo = hgetf2_native_kernel_driver< ntx,  41, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  42: arginfo = hgetf2_native_kernel_driver< ntx,  42, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  43: arginfo = hgetf2_native_kernel_driver< ntx,  43, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  44: arginfo = hgetf2_native_kernel_driver< ntx,  44, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  45: arginfo = hgetf2_native_kernel_driver< ntx,  45, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  46: arginfo = hgetf2_native_kernel_driver< ntx,  46, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  47: arginfo = hgetf2_native_kernel_driver< ntx,  47, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  48: arginfo = hgetf2_native_kernel_driver< ntx,  48, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  49: arginfo = hgetf2_native_kernel_driver< ntx,  49, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  50: arginfo = hgetf2_native_kernel_driver< ntx,  50, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  51: arginfo = hgetf2_native_kernel_driver< ntx,  51, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  52: arginfo = hgetf2_native_kernel_driver< ntx,  52, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  53: arginfo = hgetf2_native_kernel_driver< ntx,  53, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  54: arginfo = hgetf2_native_kernel_driver< ntx,  54, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  55: arginfo = hgetf2_native_kernel_driver< ntx,  55, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  56: arginfo = hgetf2_native_kernel_driver< ntx,  56, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  57: arginfo = hgetf2_native_kernel_driver< ntx,  57, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  58: arginfo = hgetf2_native_kernel_driver< ntx,  58, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  59: arginfo = hgetf2_native_kernel_driver< ntx,  59, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  60: arginfo = hgetf2_native_kernel_driver< ntx,  60, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  61: arginfo = hgetf2_native_kernel_driver< ntx,  61, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  62: arginfo = hgetf2_native_kernel_driver< ntx,  62, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  63: arginfo = hgetf2_native_kernel_driver< ntx,  63, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  64: arginfo = hgetf2_native_kernel_driver< ntx,  64, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  65: arginfo = hgetf2_native_kernel_driver< ntx,  65, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  66: arginfo = hgetf2_native_kernel_driver< ntx,  66, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  67: arginfo = hgetf2_native_kernel_driver< ntx,  67, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  68: arginfo = hgetf2_native_kernel_driver< ntx,  68, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  69: arginfo = hgetf2_native_kernel_driver< ntx,  69, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  70: arginfo = hgetf2_native_kernel_driver< ntx,  70, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  71: arginfo = hgetf2_native_kernel_driver< ntx,  71, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  72: arginfo = hgetf2_native_kernel_driver< ntx,  72, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  73: arginfo = hgetf2_native_kernel_driver< ntx,  73, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  74: arginfo = hgetf2_native_kernel_driver< ntx,  74, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  75: arginfo = hgetf2_native_kernel_driver< ntx,  75, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  76: arginfo = hgetf2_native_kernel_driver< ntx,  76, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  77: arginfo = hgetf2_native_kernel_driver< ntx,  77, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  78: arginfo = hgetf2_native_kernel_driver< ntx,  78, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  79: arginfo = hgetf2_native_kernel_driver< ntx,  79, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  80: arginfo = hgetf2_native_kernel_driver< ntx,  80, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  81: arginfo = hgetf2_native_kernel_driver< ntx,  81, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  82: arginfo = hgetf2_native_kernel_driver< ntx,  82, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  83: arginfo = hgetf2_native_kernel_driver< ntx,  83, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  84: arginfo = hgetf2_native_kernel_driver< ntx,  84, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  85: arginfo = hgetf2_native_kernel_driver< ntx,  85, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  86: arginfo = hgetf2_native_kernel_driver< ntx,  86, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  87: arginfo = hgetf2_native_kernel_driver< ntx,  87, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  88: arginfo = hgetf2_native_kernel_driver< ntx,  88, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  89: arginfo = hgetf2_native_kernel_driver< ntx,  89, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  90: arginfo = hgetf2_native_kernel_driver< ntx,  90, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  91: arginfo = hgetf2_native_kernel_driver< ntx,  91, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  92: arginfo = hgetf2_native_kernel_driver< ntx,  92, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  93: arginfo = hgetf2_native_kernel_driver< ntx,  93, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  94: arginfo = hgetf2_native_kernel_driver< ntx,  94, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  95: arginfo = hgetf2_native_kernel_driver< ntx,  95, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  96: arginfo = hgetf2_native_kernel_driver< ntx,  96, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  97: arginfo = hgetf2_native_kernel_driver< ntx,  97, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  98: arginfo = hgetf2_native_kernel_driver< ntx,  98, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case  99: arginfo = hgetf2_native_kernel_driver< ntx,  99, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        case 100: arginfo = hgetf2_native_kernel_driver< ntx, 100, DYNSCALE>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, dbound, dfac, nabove, shmem, queue ); break;
+        default: arginfo = MAGMA_ERR_NOT_SUPPORTED;
+    }
+    return arginfo;
+}
+
 
 /***************************************************************************//**
     Purpose
@@ -390,145 +610,46 @@ magma_hgetf2_native_fused(
     magma_int_t *flags,
     magma_int_t *info, magma_queue_t queue )
 {
-    magma_int_t arginfo = 0;
-    const magma_int_t ntx = HGETF2_FUSED_NTH;
+    return hgetf2_native_fused<false>( m, n, dA, ldda, ipiv, gbstep, flags, info,
+                                       NULL, NULL, 0, queue );
+}
 
-    if (m < 0 || m < n) {
-        arginfo = -1;
-    }
-    else if (n < 0 || n > min(ntx, magma_getdevice_multiprocessor_count())) {
-        arginfo = -2;
-    }
-    else if (ldda < max(1, m)) {
-        arginfo = -4;
-    }
 
-    if (arginfo != 0) {
-        magma_xerbla( __func__, -(arginfo) );
-        return arginfo;
-    }
+/***************************************************************************//**
+    Purpose
+    -------
+    The same as magma_hgetf2_native_fused, with column-wise dynamic scaling
+    before each rank-1 update: a column that could exceed HGETRF_MAX_RANK1 is
+    first multiplied by a power of two. The first arguments are the same.
 
-    if (m == 0 || n == 0) return 0;
-    if (m > HGETF2_FUSED_MAX_M) return MAGMA_ERR_NOT_SUPPORTED;
+    @param[in]
+    dbound  REAL array on the GPU, dimension (N).
+            dbound[c] is a bound on the absolute values of column c.
 
-    const magma_int_t npages = magma_ceildiv(m, ntx);
-    int igbstep = (int)gbstep;
+    @param[in,out]
+    dfac    REAL array on the GPU, dimension (N).
+            dfac[c] is multiplied by the factor applied to column c.
 
-    // As a safeguard against more than one block per multiprocessor,
-    // each block asks for half of the shared memory per block as dynamic
-    // shared memory, in addition to its static shared memory.
-    magma_int_t shmem = magma_getdevice_shmem_block() / 2;
-    int *update_flag = (int*) flags;    // update_flag is an int, not magma_int_t
-    // one variable as the launch size, as in zgetf2_native_kernel.cu (a comma
-    // inside <<< >>> is not translated correctly by hipify)
-    const magma_int_t max_n_npages = max(n, npages);
-    hgetf2_native_init_kernel<<< 1, max_n_npages, 0, queue->cuda_stream() >>>( n, npages, ipiv, update_flag);
+    @param[in]
+    nabove  INTEGER
+            The number of rows stored above dA in the same columns, that are
+            multiplied by the same factors.
 
-    // The case statement covers up to ( HGETF2_FUSED_MAX_M / ntx )
-    switch(npages) {
-        case   1: arginfo = hgetf2_native_kernel_driver< ntx,   1>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   2: arginfo = hgetf2_native_kernel_driver< ntx,   2>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   3: arginfo = hgetf2_native_kernel_driver< ntx,   3>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   4: arginfo = hgetf2_native_kernel_driver< ntx,   4>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   5: arginfo = hgetf2_native_kernel_driver< ntx,   5>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   6: arginfo = hgetf2_native_kernel_driver< ntx,   6>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   7: arginfo = hgetf2_native_kernel_driver< ntx,   7>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   8: arginfo = hgetf2_native_kernel_driver< ntx,   8>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case   9: arginfo = hgetf2_native_kernel_driver< ntx,   9>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  10: arginfo = hgetf2_native_kernel_driver< ntx,  10>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  11: arginfo = hgetf2_native_kernel_driver< ntx,  11>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  12: arginfo = hgetf2_native_kernel_driver< ntx,  12>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  13: arginfo = hgetf2_native_kernel_driver< ntx,  13>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  14: arginfo = hgetf2_native_kernel_driver< ntx,  14>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  15: arginfo = hgetf2_native_kernel_driver< ntx,  15>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  16: arginfo = hgetf2_native_kernel_driver< ntx,  16>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  17: arginfo = hgetf2_native_kernel_driver< ntx,  17>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  18: arginfo = hgetf2_native_kernel_driver< ntx,  18>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  19: arginfo = hgetf2_native_kernel_driver< ntx,  19>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  20: arginfo = hgetf2_native_kernel_driver< ntx,  20>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  21: arginfo = hgetf2_native_kernel_driver< ntx,  21>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  22: arginfo = hgetf2_native_kernel_driver< ntx,  22>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  23: arginfo = hgetf2_native_kernel_driver< ntx,  23>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  24: arginfo = hgetf2_native_kernel_driver< ntx,  24>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  25: arginfo = hgetf2_native_kernel_driver< ntx,  25>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  26: arginfo = hgetf2_native_kernel_driver< ntx,  26>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  27: arginfo = hgetf2_native_kernel_driver< ntx,  27>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  28: arginfo = hgetf2_native_kernel_driver< ntx,  28>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  29: arginfo = hgetf2_native_kernel_driver< ntx,  29>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  30: arginfo = hgetf2_native_kernel_driver< ntx,  30>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  31: arginfo = hgetf2_native_kernel_driver< ntx,  31>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  32: arginfo = hgetf2_native_kernel_driver< ntx,  32>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  33: arginfo = hgetf2_native_kernel_driver< ntx,  33>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  34: arginfo = hgetf2_native_kernel_driver< ntx,  34>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  35: arginfo = hgetf2_native_kernel_driver< ntx,  35>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  36: arginfo = hgetf2_native_kernel_driver< ntx,  36>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  37: arginfo = hgetf2_native_kernel_driver< ntx,  37>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  38: arginfo = hgetf2_native_kernel_driver< ntx,  38>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  39: arginfo = hgetf2_native_kernel_driver< ntx,  39>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  40: arginfo = hgetf2_native_kernel_driver< ntx,  40>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  41: arginfo = hgetf2_native_kernel_driver< ntx,  41>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  42: arginfo = hgetf2_native_kernel_driver< ntx,  42>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  43: arginfo = hgetf2_native_kernel_driver< ntx,  43>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  44: arginfo = hgetf2_native_kernel_driver< ntx,  44>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  45: arginfo = hgetf2_native_kernel_driver< ntx,  45>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  46: arginfo = hgetf2_native_kernel_driver< ntx,  46>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  47: arginfo = hgetf2_native_kernel_driver< ntx,  47>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  48: arginfo = hgetf2_native_kernel_driver< ntx,  48>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  49: arginfo = hgetf2_native_kernel_driver< ntx,  49>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  50: arginfo = hgetf2_native_kernel_driver< ntx,  50>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  51: arginfo = hgetf2_native_kernel_driver< ntx,  51>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  52: arginfo = hgetf2_native_kernel_driver< ntx,  52>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  53: arginfo = hgetf2_native_kernel_driver< ntx,  53>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  54: arginfo = hgetf2_native_kernel_driver< ntx,  54>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  55: arginfo = hgetf2_native_kernel_driver< ntx,  55>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  56: arginfo = hgetf2_native_kernel_driver< ntx,  56>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  57: arginfo = hgetf2_native_kernel_driver< ntx,  57>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  58: arginfo = hgetf2_native_kernel_driver< ntx,  58>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  59: arginfo = hgetf2_native_kernel_driver< ntx,  59>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  60: arginfo = hgetf2_native_kernel_driver< ntx,  60>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  61: arginfo = hgetf2_native_kernel_driver< ntx,  61>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  62: arginfo = hgetf2_native_kernel_driver< ntx,  62>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  63: arginfo = hgetf2_native_kernel_driver< ntx,  63>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  64: arginfo = hgetf2_native_kernel_driver< ntx,  64>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  65: arginfo = hgetf2_native_kernel_driver< ntx,  65>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  66: arginfo = hgetf2_native_kernel_driver< ntx,  66>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  67: arginfo = hgetf2_native_kernel_driver< ntx,  67>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  68: arginfo = hgetf2_native_kernel_driver< ntx,  68>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  69: arginfo = hgetf2_native_kernel_driver< ntx,  69>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  70: arginfo = hgetf2_native_kernel_driver< ntx,  70>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  71: arginfo = hgetf2_native_kernel_driver< ntx,  71>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  72: arginfo = hgetf2_native_kernel_driver< ntx,  72>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  73: arginfo = hgetf2_native_kernel_driver< ntx,  73>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  74: arginfo = hgetf2_native_kernel_driver< ntx,  74>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  75: arginfo = hgetf2_native_kernel_driver< ntx,  75>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  76: arginfo = hgetf2_native_kernel_driver< ntx,  76>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  77: arginfo = hgetf2_native_kernel_driver< ntx,  77>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  78: arginfo = hgetf2_native_kernel_driver< ntx,  78>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  79: arginfo = hgetf2_native_kernel_driver< ntx,  79>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  80: arginfo = hgetf2_native_kernel_driver< ntx,  80>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  81: arginfo = hgetf2_native_kernel_driver< ntx,  81>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  82: arginfo = hgetf2_native_kernel_driver< ntx,  82>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  83: arginfo = hgetf2_native_kernel_driver< ntx,  83>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  84: arginfo = hgetf2_native_kernel_driver< ntx,  84>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  85: arginfo = hgetf2_native_kernel_driver< ntx,  85>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  86: arginfo = hgetf2_native_kernel_driver< ntx,  86>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  87: arginfo = hgetf2_native_kernel_driver< ntx,  87>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  88: arginfo = hgetf2_native_kernel_driver< ntx,  88>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  89: arginfo = hgetf2_native_kernel_driver< ntx,  89>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  90: arginfo = hgetf2_native_kernel_driver< ntx,  90>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  91: arginfo = hgetf2_native_kernel_driver< ntx,  91>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  92: arginfo = hgetf2_native_kernel_driver< ntx,  92>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  93: arginfo = hgetf2_native_kernel_driver< ntx,  93>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  94: arginfo = hgetf2_native_kernel_driver< ntx,  94>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  95: arginfo = hgetf2_native_kernel_driver< ntx,  95>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  96: arginfo = hgetf2_native_kernel_driver< ntx,  96>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  97: arginfo = hgetf2_native_kernel_driver< ntx,  97>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  98: arginfo = hgetf2_native_kernel_driver< ntx,  98>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case  99: arginfo = hgetf2_native_kernel_driver< ntx,  99>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        case 100: arginfo = hgetf2_native_kernel_driver< ntx, 100>( m, n, dA, ldda, ipiv, igbstep, update_flag, info, shmem, queue ); break;
-        default: arginfo = MAGMA_ERR_NOT_SUPPORTED;
-    }
-    return arginfo;
+    @see magma_hgetf2_native_fused
+    @ingroup magma_getf2
+*******************************************************************************/
+extern "C" magma_int_t
+magma_hgetf2_native_fused_dynscale(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv, magma_int_t gbstep,
+    magma_int_t *flags,
+    magma_int_t *info,
+    const float *dbound, float *dfac, magma_int_t nabove,
+    magma_queue_t queue )
+{
+    return hgetf2_native_fused<true>( m, n, dA, ldda, ipiv, gbstep, flags, info,
+                                      dbound, dfac, nabove, queue );
 }
 
 #endif // CUDA_VERSION >= 7500 || defined(MAGMA_HAVE_HIP)

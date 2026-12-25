@@ -163,45 +163,52 @@ double get_LU_error(
 }
 
 
-// Factors the n-by-n matrix with 1 on the diagonal and in the last column, and
-// -0.9375 below the diagonal. No rows are interchanged, and
-// U(i,n) = 1.9375^(i-1), so for n >= 18 the last column overflows in FP16, and
-// no other column.
-// Then info has to be 2n: Inf or NaN in column n. Otherwise, info has to be 0,
-// the last column has to be finite, and U(n,n) correct.
+// Factors the m-by-n matrix with 1 on the diagonal and in the last column, and
+// -0.9375 below the diagonal, m >= n. The first n-1 pivots are on the diagonal,
+// and U(i,n) = 1.9375^(i-1), so for n >= 18 the last column overflows in FP16,
+// and no other column. The last size has the most rows for the panel kernel.
+// Without dynamic scaling, info has to be 2n: Inf or NaN in column n.
+// With dynamic scaling, info has to be 0, the last column has to be finite,
+// and U(n,n) correct; the first entries of the column can underflow.
 // Returns the number of failures.
 int check_overflow( magma_opts &opts )
 {
-    const magma_int_t sizes[] = { 10, 30, 60 };
+    const magma_int_t sizes[][2] = { {10, 10}, {30, 30}, {60, 60}, {51200, 60} };
     int status = 0;
-    for (int k = 0; k < 3; ++k) {
-        const magma_int_t n = sizes[k], ldda = magma_roundup( n, 32 );
+    for (int k = 0; k < 4; ++k) {
+        const magma_int_t m = sizes[k][0], n = sizes[k][1], ldda = magma_roundup( m, 32 );
         magma_int_t *ipiv, info;
         double *A;
         magmaDouble_ptr dA;
         TESTING_CHECK( magma_imalloc_cpu( &ipiv, n ));
-        TESTING_CHECK( magma_dmalloc_cpu( &A, n*n ));
+        TESTING_CHECK( magma_dmalloc_cpu( &A, m*n ));
         TESTING_CHECK( magma_dmalloc( &dA, ldda*n ));
         for (magma_int_t j = 0; j < n; ++j) {
-            for (magma_int_t i = 0; i < n; ++i) {
-                A[i + j*n] = (i == j || j == n-1 ? 1 : (i > j ? -0.9375 : 0));
+            for (magma_int_t i = 0; i < m; ++i) {
+                A[i + j*m] = (i == j || j == n-1 ? 1 : (i > j ? -0.9375 : 0));
             }
         }
-        magma_dsetmatrix( n, n, A, n, dA, ldda, opts.queue );
-        magma_dhgetrf_native( n, n, dA, ldda, ipiv, &info );
-        magma_dgetmatrix( n, n, dA, ldda, A, n, opts.queue );
+        magma_dsetmatrix( m, n, A, m, dA, ldda, opts.queue );
+        if ( opts.version == 1 ) {
+            magma_dhgetrf_native( m, n, dA, ldda, ipiv, &info );
+        }
+        else {
+            magma_dhgetrf_expert_native( m, n, dA, ldda, ipiv, opts.nb,
+                                         (opts.version == 4 ? MagmaTrue : MagmaFalse), &info );
+        }
+        magma_dgetmatrix( m, n, dA, ldda, A, m, opts.queue );
 
-        const magma_int_t expected = (n < 18 ? 0 : 2*n);
+        const magma_int_t expected = (opts.version != 5 || n < 18 ? 0 : 2*n);
         bool okay = (info == expected);
         if ( expected == 0 ) {
-            for (magma_int_t i = 0; i < n; ++i) {
-                okay = okay && isfinite( A[i + (n-1)*n] );
+            for (magma_int_t i = 0; i < m; ++i) {
+                okay = okay && isfinite( A[i + (n-1)*m] );
             }
             const double u = pow( 1.9375, n-1 );
-            okay = okay && fabs( A[n*n - 1] - u ) < 0.01*u;
+            okay = okay && fabs( A[n-1 + (n-1)*m] - u ) < 0.01*u;
         }
-        printf( "%% growth matrix, n = %lld: info %lld, expected %lld   %s\n",
-                (long long) n, (long long) info, (long long) expected, (okay ? "ok" : "failed") );
+        printf( "%% growth matrix, m = %lld, n = %lld: info %lld, expected %lld   %s\n",
+                (long long) m, (long long) n, (long long) info, (long long) expected, (okay ? "ok" : "failed") );
         status += ! okay;
 
         magma_free_cpu( ipiv );
@@ -217,7 +224,10 @@ int check_overflow( magma_opts &opts )
    --version 1: magma_dhgetrf_native (default), checked with the FP16 epsilon
    --version 2: magma_dgetrf_native, for comparison
    --version 3: magma_dgetrf_gpu, for comparison
-   For version 1, -c and -c2 also check the info for overflow in FP16.
+   --version 4: magma_dhgetrf_expert_native with DYNSCALE = MagmaTrue and
+                --nb, checked with the FP16 epsilon
+   --version 5: the same as version 4, with DYNSCALE = MagmaFalse
+   For versions 1, 4, and 5, -c and -c2 also factor matrices that overflow in FP16.
 */
 int main( int argc, char** argv)
 {
@@ -237,7 +247,7 @@ int main( int argc, char** argv)
 
     // the factors of magma_dhgetrf_native have FP16 accuracy
     const double eps_half = 0.00048828125;  // 2^-11, unit roundoff of FP16
-    const bool half = (opts.version == 1);
+    const bool half = (opts.version == 1 || opts.version == 4 || opts.version == 5);
     double tol = opts.tolerance * (half ? eps_half : lapackf77_dlamch("E"));
 
     printf("%% version %lld\n", (long long) opts.version );
@@ -296,6 +306,10 @@ int main( int argc, char** argv)
             }
             else if ( opts.version == 3 ) {
                 magma_dgetrf_gpu( M, N, d_A, ldda, ipiv, &info);
+            }
+            else if ( opts.version == 4 || opts.version == 5 ) {
+                magma_dhgetrf_expert_native( M, N, d_A, ldda, ipiv, opts.nb,
+                                             (opts.version == 4 ? MagmaTrue : MagmaFalse), &info);
             }
             else {
                 printf( "unknown version %lld\n", (long long) opts.version );
