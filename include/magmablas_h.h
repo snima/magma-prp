@@ -71,6 +71,34 @@ magma_hgemmx(
     float beta,
     float *dC, magma_int_t lddc,
     magma_queue_t queue );
+
+void
+magmablas_htrsm(
+    magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
+    magma_int_t m, magma_int_t n,
+    float alpha,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magma_queue_t queue );
+
+void
+magmablas_htrsm_work(
+    magma_side_t side, magma_uplo_t uplo, magma_trans_t transA, magma_diag_t diag,
+    magma_int_t m, magma_int_t n,
+    float alpha,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr       dB, magma_int_t lddb,
+    magmaHalf_ptr       dX, magma_int_t lddx,
+    magma_int_t flag,
+    magmaHalf_ptr d_dinvA, magma_int_t dinvA_length,
+    magma_queue_t queue );
+
+void
+magmablas_htrtri_diag(
+    magma_uplo_t uplo, magma_diag_t diag, magma_int_t n,
+    magmaHalf_const_ptr dA, magma_int_t ldda,
+    magmaHalf_ptr d_dinvA,
+    magma_queue_t queue );
 }
 
 #endif

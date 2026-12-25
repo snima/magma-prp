@@ -44,11 +44,13 @@
 #define CGETF2_FUSED_NTH    (512)
 #define DGETF2_FUSED_NTH    (512)
 #define SGETF2_FUSED_NTH    (512)
+#define HGETF2_FUSED_NTH    (512)
 //
 #define ZGETF2_FUSED_MAX_M  (7168)
 #define CGETF2_FUSED_MAX_M  (10240)
 #define DGETF2_FUSED_MAX_M  (23552)
 #define SGETF2_FUSED_MAX_M  (40960)
+#define HGETF2_FUSED_MAX_M  (51200)  // 100 pages of HGETF2_FUSED_NTH rows
 
 
 

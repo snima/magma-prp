@@ -249,6 +249,9 @@ testing_src += \
 	$(cdir)/testing_hgemm.cpp	        \
 	$(cdir)/testing_hgemm_batched.cpp	\
 	$(cdir)/testing_sgemm_fp16.cpp	\
+	$(cdir)/testing_htrsm.cpp		\
+	$(cdir)/testing_htrtri_diag.cpp	\
+	$(cdir)/testing_dgetrf_mpf_gpu.cpp	\
 
 # ----------
 testing_src += \

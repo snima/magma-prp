@@ -127,6 +127,35 @@ magma_xshgetrf_gpu(
 magma_int_t
     magma_get_hgetrf_nb( magma_int_t m, magma_int_t n );
 
+/* Mixed precision panel factorization (MPF): FP16 pivoting, FP64 LU */
+
+magma_int_t
+magma_dgetrf_mpf_native(
+    magma_int_t m, magma_int_t n,
+    magmaDouble_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv,
+    magma_int_t *info );
+
+magma_int_t
+magma_get_dgetrf_mpf_nb( magma_int_t m, magma_int_t n );
+
+magma_int_t
+magma_hgetf2_native_fused(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t *ipiv, magma_int_t gbstep,
+    magma_int_t *flags,
+    magma_int_t *info, magma_queue_t queue );
+
+magma_int_t
+magma_hgetrf_recpanel_native(
+    magma_int_t m, magma_int_t n,
+    magmaHalf_ptr dA, magma_int_t ldda,
+    magma_int_t *dipiv, magma_int_t *dipivinfo,
+    magma_int_t *dinfo, magma_int_t gbstep,
+    magmaHalf_ptr dinvA, magmaHalf_ptr dX,
+    magma_queue_t queue, magma_queue_t update_queue );
+
 magma_int_t
 magma_get_xgetrf_nb(
         magma_int_t m, magma_int_t n, magma_int_t prev_nb,
@@ -196,6 +225,13 @@ magmablas_convert_dp2hp(
     magma_queue_t queue );
 
 void
+magmablas_dtranspose_dp2hp_scaled(
+    magma_int_t m, magma_int_t n,
+    const double  *dA, magma_int_t ldda,
+    magmaHalf  *dB, magma_int_t lddb,
+    double *dwork, magma_queue_t queue );
+
+void
 magmablas_convert_hp2dp(
     magma_int_t m, magma_int_t n,
     const magmaHalf  *dA, magma_int_t ldda,
@@ -222,6 +258,15 @@ magmablas_hlaswp(
     magmaHalf *dAT, magma_int_t ldda,
     magma_int_t k1, magma_int_t k2,
     const magma_int_t *ipiv, magma_int_t inci,
+    magma_queue_t queue );
+
+void
+magma_hlaswp_rowparallel_native(
+    magma_int_t n,
+    magmaHalf *input, magma_int_t ldi,
+    magmaHalf *output, magma_int_t ldo,
+    magma_int_t k1, magma_int_t k2,
+    magma_int_t *pivinfo,
     magma_queue_t queue );
 
 #ifdef __cplusplus
