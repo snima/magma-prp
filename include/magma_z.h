@@ -594,6 +594,20 @@ magma_zgetf2_nopiv(
     magma_int_t *info);
 
 magma_int_t
+magma_zgetf2_nopiv_native_fused(
+    magma_int_t m, magma_int_t n,
+    magmaDoubleComplex_ptr dA, magma_int_t ldda,
+    magma_int_t *dinfo, magma_int_t gbstep,
+    magma_queue_t queue );
+
+magma_int_t
+magma_zgetf2_nopiv_native(
+    magma_int_t m, magma_int_t n,
+    magmaDoubleComplex_ptr dA, magma_int_t ldda,
+    magma_int_t *dinfo, magma_int_t gbstep,
+    magma_queue_t queue );
+
+magma_int_t
 magma_zgetrf_recpanel_native(
     magma_int_t m, magma_int_t n, magma_int_t recnb,
     magmaDoubleComplex_ptr dA, magma_int_t ldda,
@@ -690,6 +704,20 @@ magma_zgetrf_nopiv_gpu(
     magma_int_t m, magma_int_t n,
     magmaDoubleComplex_ptr dA, magma_int_t ldda,
     magma_int_t *info);
+
+magma_int_t
+magma_zgetrf_nopiv_expert_gpu_work(
+    magma_int_t m, magma_int_t n,
+    magmaDoubleComplex_ptr dA, magma_int_t ldda,
+    magma_int_t *info, magma_int_t nb,
+    void* device_work, magma_int_t *lwork_device,
+    magma_event_t events[2], magma_queue_t queues[2] );
+
+magma_int_t
+magma_zgetrf_nopiv_native(
+    magma_int_t m, magma_int_t n,
+    magmaDoubleComplex_ptr dA, magma_int_t ldda,
+    magma_int_t *info );
 
 magma_int_t
 magma_zgetri_gpu(
